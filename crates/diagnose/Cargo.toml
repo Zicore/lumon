@@ -1,0 +1,11 @@
+[package]
+name = "mon-diagnose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mon-collect = { path = "../collect" }
+mon-model = { path = "../model" }

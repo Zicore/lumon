@@ -1,0 +1,20 @@
+[package]
+name = "mon-scenarios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mon-scenario"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+mon-collect = { path = "../../crates/collect" }
+mon-diagnose = { path = "../../crates/diagnose" }
+mon-model = { path = "../../crates/model" }
+mon-runtime = { path = "../../crates/runtime" }
+
+[dependencies]
+mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }

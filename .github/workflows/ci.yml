@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+      # Install the version pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: cargo xtask check
+      # The Windows runner runs as administrator, so the host refuses to start extensions.
+      # Run the process tests again under a standard account.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci-host-tests-unelevated.ps1

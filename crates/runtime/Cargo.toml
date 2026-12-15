@@ -1,0 +1,20 @@
+[package]
+name = "mon-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mon-collect = { path = "../collect" }
+mon-diagnose = { path = "../diagnose" }
+mon-ipc = { version = "0.1.0", path = "../ipc" }
+mon-model = { path = "../model" }
+mon-recorder = { path = "../recorder" }
+
+[target.'cfg(windows)'.dependencies]
+mon-platform-windows = { path = "../platform-windows" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mon-platform-linux = { path = "../platform-linux" }

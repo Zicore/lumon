@@ -1,0 +1,3 @@
+PawnIO.Modules-0.2.2.zip
+Source: https://codeload.github.com/namazso/PawnIO.Modules/zip/0.2.2
+SHA-256: 26ec69b610968a32cdc90139ef75fac22f50188d920c0faa3f454210258ed781

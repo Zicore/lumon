@@ -1,0 +1,33 @@
+[package]
+name = "mon-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Out-of-process extensions (ADR 0005 §1). Includes the manifest, app protocol, host (using a Job
+# Object on Windows) and demo extension for tests.
+
+[[bin]]
+name = "mon-plugin-demo"
+path = "src/bin/demo.rs"
+
+[dependencies]
+mon-ipc = { version = "0.1.0", path = "../ipc" }
+mon-model = { path = "../model", features = ["serde"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

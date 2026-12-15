@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["apps/*", "crates/*", "spikes/*", "xtask"]
+exclude = ["vendor/egui_glow"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Keep line tables for WPA and perf separate to keep the release binary small.
+# The build directory holds a PDB on Windows or a .dwp file on Linux.
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+# Our egui_glow 0.37.0 patch makes Painter::read_screen_rgba return an empty image for
+# zero-sized windows (0 × 0 when minimized on Windows). This avoids a "chunk size must be
+# non-zero" panic in image_from_gl_rows. Upstream main lacks this check too.
+# Remove the patch once an egui release includes the check.
+[patch.crates-io]
+egui_glow = { path = "vendor/egui_glow" }

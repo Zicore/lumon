@@ -1,0 +1,18 @@
+[package]
+name = "mon-collectord"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "collectord"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+mon-platform-windows = { path = "../../crates/platform-windows" }
+mon-runtime = { path = "../../crates/runtime" }
+
+[dependencies]
+mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }

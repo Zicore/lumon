@@ -1,0 +1,18 @@
+[package]
+name = "mon-platform-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mon-model = { path = "../model" }
+
+[features]
+# User session services over D-Bus for the desktop app only.
+session = ["dep:zbus"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+zbus = { version = "5", optional = true }

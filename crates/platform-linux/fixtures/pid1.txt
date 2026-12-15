@@ -1,0 +1,15 @@
+1 (systemd) S 0 1 1 0 -1 4194560 100 10 2 0 10 20 0 0 20 0 1 0 2142 33554432 3162 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 2 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+Name:	systemd
+State:	S (sleeping)
+Pid:	1
+PPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+VmSize:	   32768 kB
+VmRSS:	   12648 kB
+RssAnon:	    4128 kB
+RssFile:	    8520 kB
+Threads:	1
+Cpus_allowed:	0000000f
+Cpus_allowed_list:	0-3

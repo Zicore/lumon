@@ -1,0 +1,24 @@
+[package]
+name = "mon-remote-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The remote extension accepts paired runners and reports their machines through the extension
+# protocol (ADR 0005, section 3). A separate process in the host's job object keeps TLS and
+# networking out of the app.
+
+[[bin]]
+name = "mon-plugin-remote"
+path = "src/main.rs"
+
+[dependencies]
+mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }
+mon-plugin = { path = "../../crates/plugin" }
+mon-remote = { path = "../../crates/remote" }
+mon-wire = { path = "../../crates/wire" }
+
+[dev-dependencies]
+mon-model = { path = "../../crates/model" }

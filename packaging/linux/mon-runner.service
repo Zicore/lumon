@@ -1,0 +1,75 @@
+# Lumon runner service (ADR 0005, section 5).
+#
+# The dedicated system user has no extra privileges. It can read CPU and memory
+# usage for all processes. Disk I/O is unknown for processes owned by other users.
+# Recordings in /var/lib/mon-runner are limited to one day and 256 MiB.
+# Keys and pairing state live in /var/lib/mon-runner/uplink (0700).
+# The runner connects only after pairing and sends process names and readings.
+# Command lines require --share-commands.
+#
+# Use scripts/runner-service.ps1 to install, update, pair or remove the service.
+
+[Unit]
+Description=Lumon runner
+Documentation=https://github.com/Zicore/lumon/blob/main/docs/adr/0005-plugins-remote.md
+
+[Service]
+Type=exec
+User=mon-runner
+Group=mon-runner
+ExecStart=/usr/local/bin/mon-runner --every 60 --record /var/lib/mon-runner --uplink /var/lib/mon-runner/uplink
+StateDirectory=mon-runner
+StateDirectoryMode=0750
+UMask=0027
+
+# On SIGTERM the runner finishes recording and exits within a second.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=10
+
+# Enforce resource limits at the OS level. The runner needs only a few MiB.
+MemoryMax=64M
+TasksMax=16
+Nice=10
+CPUWeight=20
+IOWeight=20
+
+# Keep /proc visible for sampling. A separate network namespace would have its own
+# counters, so restrict only address families and addresses. Allow outbound traffic
+# only to local and private networks (LANs and VPNs such as Tailscale). Block internet
+# access. The runner opens no listening port.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Allow only the standard pseudo-devices and NVIDIA devices needed by NVML
+# to read GPU data. The runner reads AMD and Intel data through sysfs
+# without device access.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=char-nvidia rw
+DeviceAllow=char-nvidiactl rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

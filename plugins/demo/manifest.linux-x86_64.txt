@@ -1,0 +1,7 @@
+id=demo
+name=Demo computer
+version=0.1.0
+contract=2
+platform=linux-x86_64
+entry=mon-plugin-demo
+capabilities=source.telemetry

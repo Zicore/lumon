@@ -1,0 +1,36 @@
+[package]
+name = "mon-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lumon"
+path = "src/main.rs"
+
+[dependencies]
+# OpenGL keeps the dependency count substantially lower than wgpu.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+mon-collect = { path = "../../crates/collect" }
+mon-diagnose = { path = "../../crates/diagnose" }
+mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }
+mon-model = { path = "../../crates/model" }
+mon-plugin = { path = "../../crates/plugin" }
+mon-recorder = { path = "../../crates/recorder" }
+mon-runtime = { path = "../../crates/runtime" }
+mon-scan = { path = "../../crates/scan" }
+
+[target.'cfg(windows)'.dependencies]
+mon-platform-windows = { path = "../../crates/platform-windows" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Load libraries for both Linux display protocols at runtime.
+eframe = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+# Linux uses egui's monochrome emoji fonts (MIT/OFL) for icons. See theme::icon.
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+mon-platform-linux = { path = "../../crates/platform-linux", features = ["session"] }
+
+[build-dependencies]
+winresource = "0.1"
