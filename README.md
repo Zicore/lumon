@@ -4,6 +4,8 @@ Lumon is a desktop process and performance monitor for Windows and Linux.
 It records system activity so you can investigate a slowdown after it has passed.
 Findings distinguish direct measurements from correlations with busy applications.
 
+![Lumon Overview with CPU, memory, disk, network, GPU and response time charts above a list of processes ranked by CPU usage](docs/images/lumon-overview.png)
+
 ## Get started
 
 **Windows** — Download the ZIP from [Lumon releases](https://github.com/Zicore/lumon-releases/releases),
