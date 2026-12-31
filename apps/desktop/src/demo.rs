@@ -11,6 +11,7 @@ use mon_model::{
     ChurnGroup, DiskMetric, FanMetric, Frame, GpuMetric, ProbeMetric, ProcKey, ProcMeta, ProcUsage,
     SensorMetric, SystemMetric,
 };
+use mon_plugin::protocol::{AgentCall, AgentReport, AgentState, AgentTask};
 use mon_runtime::now_ms;
 use mon_scan::{Builder, ScanState, sort_by_size};
 
@@ -36,6 +37,7 @@ fn fill_catalog(catalog: &mut Catalog) {
             session,
             command: Some(command.to_string()),
             directory: None,
+            inherited: Default::default(),
         });
     };
     add(1, None, "explorer.exe", 1, "explorer.exe");
@@ -84,6 +86,7 @@ fn fill_catalog(catalog: &mut Catalog) {
             session: 1,
             command: Some("claude".to_string()),
             directory: Some(directory.to_string()),
+            inherited: Default::default(),
         });
         catalog.insert(ProcMeta {
             key: key(pid + 1),
@@ -93,6 +96,7 @@ fn fill_catalog(catalog: &mut Catalog) {
             session: 1,
             command: Some("node vitest run".to_string()),
             directory: Some(directory.to_string()),
+            inherited: Default::default(),
         });
     }
 }
@@ -304,6 +308,7 @@ fn frame(second: u64, end_ms: u64) -> Frame {
         } else {
             Vec::new()
         },
+        gpu_loads: vec![(key(60), [0.0, 96.0, 0.0, 0.0])],
     }
 }
 
@@ -424,6 +429,61 @@ pub fn fill(data: &mut Data) {
     ]);
     data.mode = Some(mon_collect::Mode::Basic);
     data.generation = 1;
+}
+
+/// What the three demo agents are working on.
+pub fn agent_report() -> AgentReport {
+    let ago = |seconds: u64| Some(now_ms().saturating_sub(seconds * 1000));
+    let task =
+        |pid: u32, title: Option<&str>, since, request: &str, statement: &str, purpose: &str| {
+            AgentTask {
+                agent: "claude".to_string(),
+                pid,
+                start_time: key(pid).start_time,
+                session: format!("demo-{pid}"),
+                title: title.map(str::to_string),
+                state: AgentState::Working,
+                since_ms: ago(since),
+                request: Some(request.to_string()),
+                statement: Some(statement.to_string()),
+                calls: vec![AgentCall {
+                    tool: "Bash".to_string(),
+                    purpose: Some(purpose.to_string()),
+                    command: Some("node vitest run".to_string()),
+                    started_ms: ago(since / 2),
+                    background: false,
+                }],
+            }
+        };
+    AgentReport {
+        tasks: vec![
+            task(
+                80,
+                Some("Speed up the product search"),
+                1260,
+                "The search takes two seconds. Find out why and fix it.",
+                "The index is rebuilt on every request. I measure the fix now.",
+                "Run the search tests",
+            ),
+            task(
+                82,
+                Some("Vouchers in the checkout"),
+                540,
+                "Customers should be able to redeem several vouchers.",
+                "The rules are in place. The tests cover combined vouchers.",
+                "Run the checkout tests",
+            ),
+            task(
+                84,
+                // Sessions started by other tools have no title.
+                None,
+                95,
+                "> The shop is too bright at night. Please add a dark theme.",
+                "Colors are defined. I check the components next.",
+                "Run the component tests",
+            ),
+        ],
+    }
 }
 
 /// Capacity and free space of demo drives.

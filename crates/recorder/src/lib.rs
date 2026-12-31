@@ -11,18 +11,20 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use mon_model::{
-    ChurnGroup, DiskMetric, FanMetric, Frame, GpuMetric, ProbeMetric, ProcKey, ProcMeta, ProcUsage,
-    SensorMetric, SystemMetric,
+    AgentSession, ChurnGroup, DiskMetric, FanMetric, Frame, GPU_CARDS, GpuLoads, GpuMetric,
+    Inherited, ProbeMetric, ProcKey, ProcMeta, ProcUsage, SensorMetric, SystemMetric,
 };
 
 const FILE_EXTENSION: &str = "monrec";
 /// Format 4 added IDs for disks without drive letters (`TAG_DISKS`). Format 5 distinguishes missing
 /// GPU utilization, temperature and memory readings from zero. Format 6 stores all GPUs including
-/// shared memory, with [`SystemMetric::gpu_main_only`] in the low bit of the encoded count. Older
-/// readers skip files in newer formats to avoid misinterpreting values.
-const FORMAT_VERSION: u8 = 6;
+/// shared memory, with [`SystemMetric::gpu_main_only`] in the low bit of the encoded count. Format 7
+/// adds the agent session a process was started from. Format 8 tells apart the load of a process on
+/// several graphics cards (`TAG_GPU_LOADS`). Older readers skip files in newer formats to avoid
+/// misinterpreting values.
+const FORMAT_VERSION: u8 = 8;
 /// Supported formats. Continue an older file for the current hour in its original format.
-const READABLE: [u8; 4] = [3, 4, 5, 6];
+const READABLE: [u8; 6] = [3, 4, 5, 6, 7, 8];
 /// Marker for missing GPU memory readings since format 5.
 const MISSING_BYTES: u64 = u64::MAX;
 const FRAMES_PER_BLOCK: usize = 10;
@@ -37,6 +39,9 @@ const TAG_SENSORS: u8 = 3;
 const TAG_NET: u8 = 4;
 /// Disk IDs other than single drive letters for the preceding frame, available since format 4.
 const TAG_DISKS: u8 = 5;
+/// Load per process and graphics card for the preceding frame on computers with several cards,
+/// available since format 8.
+const TAG_GPU_LOADS: u8 = 6;
 /// Placeholder for missing temperature and power readings.
 const MISSING: f32 = -1000.0;
 /// Limit for both compressed and uncompressed block sizes. A ten-frame block fits well below it.
@@ -213,7 +218,7 @@ fn read_key(reader: &mut Reader) -> Option<ProcKey> {
     })
 }
 
-fn write_meta(writer: &mut Writer, meta: &ProcMeta) {
+fn write_meta(writer: &mut Writer, meta: &ProcMeta, version: u8) {
     writer.u8(TAG_META);
     write_key(writer, &meta.key);
     match &meta.parent {
@@ -227,9 +232,32 @@ fn write_meta(writer: &mut Writer, meta: &ProcMeta) {
     writer.text(&meta.name);
     writer.varint(u64::from(meta.session));
     writer.optional_text(meta.command.as_deref());
+    if version >= 7 {
+        let inherited = &meta.inherited;
+        writer.varint((inherited.sessions.len() as u64) << 1 | u64::from(inherited.partial));
+        for session in &inherited.sessions {
+            writer.text(&session.agent);
+            writer.text(&session.id);
+        }
+    }
 }
 
-fn read_meta(reader: &mut Reader) -> Option<ProcMeta> {
+fn read_inherited(reader: &mut Reader) -> Option<Inherited> {
+    let head = reader.varint()?;
+    let mut sessions = Vec::new();
+    for _ in 0..(head >> 1).min(reader.remaining() as u64) {
+        sessions.push(AgentSession {
+            agent: reader.text()?,
+            id: reader.text()?,
+        });
+    }
+    Some(Inherited {
+        sessions,
+        partial: head & 1 == 1,
+    })
+}
+
+fn read_meta(reader: &mut Reader, version: u8) -> Option<ProcMeta> {
     let key = read_key(reader)?;
     let parent = match reader.u8()? {
         0 => None,
@@ -243,6 +271,11 @@ fn read_meta(reader: &mut Reader) -> Option<ProcMeta> {
         session: u32::try_from(reader.varint()?).ok()?,
         command: reader.optional_text()?,
         directory: None,
+        inherited: if version >= 7 {
+            read_inherited(reader)?
+        } else {
+            Inherited::default()
+        },
     })
 }
 
@@ -375,6 +408,9 @@ fn write_frame(writer: &mut Writer, frame: &Frame, version: u8) {
     if frame.system.net_per_process {
         write_net(writer, frame);
     }
+    if version >= 8 && !frame.gpu_loads.is_empty() {
+        write_gpu_loads(writer, frame);
+    }
     if let Some(sensors) = &frame.system.sensors {
         write_sensors(writer, frame.time_ms, sensors);
     }
@@ -427,6 +463,37 @@ fn write_net(writer: &mut Writer, frame: &Frame) {
         writer.varint(usage.net_received_per_s as u64);
         writer.varint(usage.net_sent_per_s as u64);
     }
+}
+
+fn write_gpu_loads(writer: &mut Writer, frame: &Frame) {
+    writer.u8(TAG_GPU_LOADS);
+    writer.varint(frame.time_ms);
+    let cards = frame.system.gpus.len().min(GPU_CARDS);
+    writer.varint(cards as u64);
+    writer.varint(frame.gpu_loads.len() as u64);
+    for (key, loads) in &frame.gpu_loads {
+        write_key(writer, key);
+        for load in &loads[..cards] {
+            writer.scaled(*load, 10.0);
+        }
+    }
+}
+
+/// Timestamp and per-process loads.
+fn read_gpu_loads(reader: &mut Reader) -> Option<(u64, Vec<(ProcKey, GpuLoads)>)> {
+    let time_ms = reader.varint()?;
+    let cards = usize::try_from(reader.varint()?).ok()?;
+    let count = reader.varint()?;
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        let key = read_key(reader)?;
+        let mut loads = GpuLoads::default();
+        for load in loads.get_mut(..cards)? {
+            *load = reader.scaled(10.0)?;
+        }
+        rows.push((key, loads));
+    }
+    Some((time_ms, rows))
 }
 
 /// Bytes received and sent per second by one process.
@@ -611,6 +678,8 @@ fn read_frame(reader: &mut Reader, version: u8) -> Option<Frame> {
         system,
         usage,
         churn,
+        // Stored in a separate section after the frame.
+        gpu_loads: Vec::new(),
     })
 }
 
@@ -619,7 +688,8 @@ pub struct Recorder {
     dir: PathBuf,
     /// Hour, file and format version.
     file: Option<(u64, File, u8)>,
-    written_metas: HashSet<ProcKey>,
+    /// Processes written to this file, each with its parent.
+    written_metas: HashMap<ProcKey, Option<ProcKey>>,
     pending: Writer,
     pending_frames: usize,
     retention_ms: u64,
@@ -731,7 +801,7 @@ impl Recorder {
         let mut recorder = Self {
             dir,
             file: None,
-            written_metas: HashSet::new(),
+            written_metas: HashMap::new(),
             pending: Writer::default(),
             pending_frames: 0,
             retention_ms,
@@ -755,7 +825,7 @@ impl Recorder {
         let mut recorder = Self {
             dir,
             file: None,
-            written_metas: HashSet::new(),
+            written_metas: HashMap::new(),
             pending: Writer::default(),
             pending_frames: 0,
             retention_ms,
@@ -774,7 +844,18 @@ impl Recorder {
     pub fn record(
         &mut self,
         frame: &Frame,
+        meta: impl FnMut(&ProcKey) -> Option<ProcMeta>,
+    ) -> io::Result<()> {
+        self.record_with(frame, meta, |_| Vec::new())
+    }
+
+    /// Like [`Recorder::record`]. `evidence` names further processes that show which agent session
+    /// a process belongs to, so that readers of the recording reach the same result.
+    pub fn record_with(
+        &mut self,
+        frame: &Frame,
         mut meta: impl FnMut(&ProcKey) -> Option<ProcMeta>,
+        mut evidence: impl FnMut(&ProcKey) -> Vec<ProcKey>,
     ) -> io::Result<()> {
         let hour = file_hour(frame.time_ms);
         if self.file.as_ref().is_some_and(|(open, _, _)| *open != hour) {
@@ -802,33 +883,38 @@ impl Recorder {
             self.file = Some((hour, file, version));
         }
 
-        let mut parents: Vec<ProcKey> = frame
+        let mut needed: Vec<ProcKey> = frame
             .usage
             .iter()
             .map(|(key, _)| *key)
             .chain(frame.churn.iter().filter_map(|group| group.parent))
             .collect();
-        // Include ancestors to preserve agent attribution after a restart.
-        let mut index = 0;
-        while index < parents.len() {
-            let key = parents[index];
-            index += 1;
-            if self.written_metas.contains(&key) {
-                continue;
-            }
-            // Retry missing entries on later frames by leaving them unmarked.
-            if let Some(found) = meta(&key) {
-                self.written_metas.insert(key);
-                if let Some(parent) = found.parent {
-                    parents.push(parent);
-                }
-                write_meta(&mut self.pending, &found);
-            }
-        }
         let version = self
             .file
             .as_ref()
             .map_or(FORMAT_VERSION, |(_, _, version)| *version);
+        // Include ancestors to preserve agent attribution after a restart. Follow them even once
+        // they are written: evidence for an idle ancestor can turn up later.
+        let mut seen = HashSet::new();
+        while let Some(key) = needed.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            let parent = match self.written_metas.get(&key) {
+                Some(parent) => *parent,
+                None => {
+                    // Retry missing entries on later frames by leaving them unmarked.
+                    let Some(found) = meta(&key) else {
+                        continue;
+                    };
+                    self.written_metas.insert(key, found.parent);
+                    write_meta(&mut self.pending, &found, version);
+                    found.parent
+                }
+            };
+            needed.extend(parent);
+            needed.extend(evidence(&key));
+        }
         write_frame(&mut self.pending, frame, version);
         self.pending_frames += 1;
         if self.pending_frames >= FRAMES_PER_BLOCK {
@@ -1015,7 +1101,7 @@ fn scan_file(
     }
 }
 
-/// Network and sensor entries in a block extend the preceding frame. Emit a frame only once no more
+/// Entries such as network and sensor readings in a block extend the preceding frame. Emit a frame only once no more
 /// entries can belong to it.
 fn decode_block(
     plain: &[u8],
@@ -1032,7 +1118,7 @@ fn decode_block(
     while let Some(tag) = reader.u8() {
         match tag {
             TAG_META => {
-                let Some(meta) = read_meta(&mut reader) else {
+                let Some(meta) = read_meta(&mut reader, version) else {
                     break;
                 };
                 item(Item::Meta(meta))?;
@@ -1066,6 +1152,16 @@ fn decode_block(
                             usage.net_sent_per_s = sent;
                         }
                     }
+                }
+            }
+            TAG_GPU_LOADS => {
+                let Some((time_ms, rows)) = read_gpu_loads(&mut reader) else {
+                    break;
+                };
+                if let Some(frame) = pending.as_mut()
+                    && frame.time_ms == time_ms
+                {
+                    frame.gpu_loads = rows;
                 }
             }
             TAG_SENSORS => {
@@ -1107,8 +1203,8 @@ mod tests {
         usage_of,
     };
     use mon_model::{
-        ChurnGroup, DiskMetric, FanMetric, Frame, GpuMetric, ProbeMetric, ProcKey, ProcMeta,
-        ProcUsage, SensorMetric, SystemMetric,
+        AgentSession, ChurnGroup, DiskMetric, FanMetric, Frame, GpuMetric, Inherited, ProbeMetric,
+        ProcKey, ProcMeta, ProcUsage, SensorMetric, SystemMetric,
     };
     use std::path::PathBuf;
 
@@ -1194,6 +1290,7 @@ mod tests {
             session: 1,
             command: Some(format!("proc{pid} --flag")),
             directory: None,
+            inherited: Default::default(),
         }
     }
 
@@ -1309,6 +1406,10 @@ mod tests {
                 count: 12,
                 cpu_percent: 7.5,
             }],
+            gpu_loads: pids
+                .iter()
+                .map(|pid| (key(*pid), [4.0, 12.5, 0.0, 0.0]))
+                .collect(),
         }
     }
 
@@ -1327,6 +1428,7 @@ mod tests {
             session: 1,
             command: None,
             directory: None,
+            inherited: Default::default(),
         };
         let time = 500 * MS_PER_HOUR;
         let frame = |offset: u64| Frame {
@@ -1335,6 +1437,7 @@ mod tests {
             system: SystemMetric::default(),
             usage: vec![(wanted, ProcUsage::default())],
             churn: Vec::new(),
+            gpu_loads: Vec::new(),
         };
         // The first frame arrives before the catalog entry. The second can resolve it.
         recorder.record(&frame(0), |_| None).expect("Frame");
@@ -1345,6 +1448,93 @@ mod tests {
         let recording = load(&dir.0, time, time + 2000);
         assert_eq!(recording.frames.len(), 2);
         assert_eq!(recording.metas.get(&wanted), Some(&late));
+    }
+
+    #[test]
+    fn agent_sessions_are_recorded_with_their_evidence() {
+        let dir = TempDir::new("sessions");
+        let session = AgentSession {
+            agent: "claude".to_string(),
+            id: "session-0001".to_string(),
+        };
+        let with = |pid, parent, sessions: Vec<AgentSession>, partial| ProcMeta {
+            inherited: Inherited { sessions, partial },
+            ..meta(pid, parent)
+        };
+        let known = [
+            with(1, None, Vec::new(), false),
+            with(2, Some(1), vec![session.clone()], false),
+            with(3, None, Vec::new(), true),
+        ];
+        let lookup = |key: &ProcKey| known.iter().find(|meta| meta.key == *key).cloned();
+        let mut recorder = Recorder::open(&dir.0).expect("Recorder");
+        // The evidence turns up one frame after the process.
+        recorder
+            .record(&frame(BASE, &[3]), lookup)
+            .expect("schreiben");
+        recorder
+            .record_with(&frame(BASE + 1000, &[3]), lookup, |wanted| {
+                if *wanted == key(3) {
+                    vec![key(2)]
+                } else {
+                    Vec::new()
+                }
+            })
+            .expect("schreiben");
+        recorder.flush().expect("flush");
+        let read = load(&dir.0, BASE, BASE + 2000).metas;
+        for meta in &known {
+            assert_eq!(read.get(&meta.key), Some(meta), "mit Beleg und Eltern");
+        }
+
+        // An older file continues without sessions and stays readable.
+        let mut writer = super::Writer::default();
+        super::write_meta(&mut writer, &known[1], 6);
+        let mut reader = super::Reader {
+            data: &writer.0[1..],
+            position: 0,
+        };
+        let old = super::read_meta(&mut reader, 6).expect("lesbar");
+        assert_eq!(old.inherited, Inherited::default());
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    /// The agent of an idle program turns up while only a child of that program is active.
+    #[test]
+    fn evidence_for_an_idle_ancestor_is_recorded_when_it_turns_up() {
+        let dir = TempDir::new("late-evidence");
+        let known = [
+            meta(1, None),
+            meta(2, Some(1)),
+            meta(3, None),
+            meta(4, Some(3)),
+        ];
+        let lookup = |key: &ProcKey| known.iter().find(|meta| meta.key == *key).cloned();
+        let mut recorder = Recorder::open(&dir.0).expect("Recorder");
+        recorder
+            .record(&frame(BASE, &[4]), lookup)
+            .expect("schreiben");
+        for second in 1..3 {
+            recorder
+                .record_with(&frame(BASE + second * 1000, &[4]), lookup, |wanted| {
+                    if *wanted == key(3) {
+                        vec![key(2)]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .expect("schreiben");
+        }
+        recorder.flush().expect("flush");
+        let mut written = Vec::new();
+        super::scan(&dir.0, BASE, BASE + 5000, |item| {
+            if let super::Item::Meta(meta) = item {
+                written.push(meta.key.pid);
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        written.sort_unstable();
+        assert_eq!(written, [1, 2, 3, 4], "jeder Prozess einmal");
     }
 
     #[test]
@@ -1708,6 +1898,28 @@ mod tests {
         let recording = load(&temp.0, now, now + 60_000);
         assert_eq!(recording.frames.len(), 10);
         assert_eq!(recording.frames[0].system.gpus, vec![gpu]);
+    }
+
+    /// Format 8 tells the cards apart. Continuing an older file leaves that open.
+    #[test]
+    fn loads_per_card_are_recorded_from_format_8() {
+        let recorded = |version: u8| {
+            let temp = TempDir::new(&format!("cards-{version}"));
+            std::fs::create_dir_all(&temp.0).unwrap();
+            std::fs::write(hour_path(&temp.0, BASE / MS_PER_HOUR), [version]).unwrap();
+            let mut recorder = Recorder::with_limits(&temp.0, u64::MAX, u64::MAX).expect("öffnen");
+            recorder
+                .record(&frame(BASE, &[1, 2]), |_| None)
+                .expect("Frame");
+            recorder.flush().expect("flush");
+            let frames = load(&temp.0, BASE, BASE + 1000).frames;
+            assert_eq!(frames.len(), 1);
+            frames[0].clone()
+        };
+        let (old, new) = (recorded(7), recorded(8));
+        assert_eq!(old.usage, new.usage);
+        assert!(old.gpu_loads.is_empty());
+        assert_eq!(new.gpu_loads, frame(BASE, &[1, 2]).gpu_loads);
     }
 
     /// Format 6 records all GPUs. Appending to an older file stores just the primary GPU, which

@@ -92,6 +92,7 @@ fn tick(time_ms: u64, names: &[(u32, &str)]) -> Tick {
                 session: 0,
                 command: Some("secret --token".to_string()),
                 directory: Some("/home/someone/project".to_string()),
+                inherited: Default::default(),
             })
             .collect(),
     }
@@ -676,6 +677,7 @@ fn history_comes_from_the_runner_per_boot_in_bounded_parts_without_commands() {
                     session: 0,
                     command: Some("secret --token".to_string()),
                     directory: Some("/home/someone".to_string()),
+                    inherited: Default::default(),
                 }],
                 ..HistoryChunk::default()
             });

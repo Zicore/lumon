@@ -199,6 +199,7 @@ fn card(ui: &mut egui::Ui, computer: &Computer) -> egui::Response {
             ui.set_min_height(260.0);
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.set_max_width((ui.available_width() - 26.0).max(1.0));
                 ui.label(RichText::new(icon::COMPUTER).font(theme::icons(22.0)).color(palette.accent));
                 ui.add(egui::Label::new(RichText::new(&computer.name).font(semibold(19.0))).truncate());
             });
@@ -233,6 +234,44 @@ fn card(ui: &mut egui::Ui, computer: &Computer) -> egui::Response {
             ui.add_space(8.0);
             ui.label(RichText::new(t(if computer.id.is_some() { "Open dashboard →" } else { "Connection settings →" })).color(palette.accent));
         }).response.interact(Sense::click());
+    // These measurements belong to this card, independent of the active
+    // machine, its cursor and any recording currently being reviewed.
+    if (computer.cpu.is_some() || computer.memory.is_some())
+        && crate::kit::expand_button(ui, response.rect.shrink(12.0), &computer.name)
+    {
+        let mut bars = Vec::new();
+        if let Some(cpu) = computer.cpu {
+            bars.push((
+                "CPU".to_string(),
+                crate::chart_view::Unit::Percent.format(cpu),
+                cpu / 100.0,
+                palette.cpu,
+            ));
+        }
+        if let Some((used, total)) = computer.memory {
+            let share = used as f32 / total as f32;
+            bars.push((
+                "RAM".to_string(),
+                format!(
+                    "{} / {} · {}",
+                    theme::bytes(used as f64),
+                    theme::bytes(total as f64),
+                    crate::chart_view::Unit::Percent.format(share * 100.0)
+                ),
+                share,
+                palette.memory,
+            ));
+        }
+        let mut source = format!("{} · {}", computer.name, t(status));
+        if let Some(time) = computer.timestamp {
+            source.push_str(&format!(
+                " · {} {}",
+                theme::day_label(time, mon_runtime::now_ms()),
+                theme::clock(time)
+            ));
+        }
+        crate::chart_view::bars_from(ui, "CPU · RAM", Some(source), bars);
+    }
     crate::kit::describe(ui, &response, &tf("Open computer {}", &[&computer.name]));
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(

@@ -1167,6 +1167,7 @@ mod tests {
                 session: 1,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             });
         };
         add(1, None, "explorer.exe");
@@ -1214,6 +1215,7 @@ mod tests {
                 },
             )],
             churn: Vec::new(),
+            gpu_loads: Vec::new(),
         }
     }
 
@@ -1267,6 +1269,7 @@ mod tests {
                 session: 1,
                 command: None,
                 directory: Some(directory.to_string()),
+                inherited: Default::default(),
             });
             catalog.insert(ProcMeta {
                 key: key(pid + 1),
@@ -1276,6 +1279,7 @@ mod tests {
                 session: 1,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             });
         }
         let frames = series(10, |frame| {

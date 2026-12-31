@@ -1541,6 +1541,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1773,8 +1779,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mon-agents-plugin"
+version = "0.3.0"
+dependencies = [
+ "mon-collect",
+ "mon-plugin",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mon-cli"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-collect",
  "mon-diagnose",
@@ -1787,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "mon-collect"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-model",
  "mon-platform-linux",
@@ -1796,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "mon-collectord"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-ipc",
  "mon-platform-windows",
@@ -1805,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "mon-desktop"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",
@@ -1824,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "mon-diagnose"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-collect",
  "mon-model",
@@ -1832,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "mon-ipc"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-model",
  "postcard",
@@ -1842,14 +1858,14 @@ dependencies = [
 
 [[package]]
 name = "mon-model"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mon-platform-linux"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mon-model",
@@ -1858,11 +1874,11 @@ dependencies = [
 
 [[package]]
 name = "mon-platform-macos"
-version = "0.1.1"
+version = "0.3.0"
 
 [[package]]
 name = "mon-platform-windows"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-model",
  "mon-scan",
@@ -1872,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "mon-plugin"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mon-ipc",
@@ -1885,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "mon-recorder"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "lz4_flex",
  "mon-model",
@@ -1893,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "mon-remote"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-model",
  "mon-wire",
@@ -1907,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "mon-remote-plugin"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-ipc",
  "mon-model",
@@ -1918,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "mon-runner"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mon-collect",
@@ -1933,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "mon-runtime"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-collect",
  "mon-diagnose",
@@ -1946,11 +1962,11 @@ dependencies = [
 
 [[package]]
 name = "mon-scan"
-version = "0.1.1"
+version = "0.3.0"
 
 [[package]]
 name = "mon-scenarios"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-collect",
  "mon-diagnose",
@@ -1961,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "mon-wire"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "mon-model",
  "prost",
@@ -3113,6 +3129,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "serde_repr"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3292,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "spike-etw"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "ferrisetw",
  "windows-sys 0.61.2",
@@ -3300,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "spike-remote-tls"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "prost",
  "rcgen",
@@ -4467,7 +4496,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "sha2",
 ]
@@ -4639,6 +4668,12 @@ name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"

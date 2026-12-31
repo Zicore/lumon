@@ -214,6 +214,7 @@ mod tests {
                 session: 1,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             }],
             frames: vec![Frame::default()],
             live: vec![key],

@@ -1,7 +1,10 @@
 //! Platform-independent data model.
 
+pub mod agent_session;
 pub mod autostart;
 pub mod cpu_detail;
+
+pub use agent_session::{AgentSession, Inherited};
 
 /// A process's open TCP connections.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +43,23 @@ pub struct ProcSample {
     pub handles: u32,
 }
 
+/// Graphics cards told apart in the load of a process.
+pub const GPU_CARDS: usize = 4;
+
+/// Utilization of the busiest engine on each card, indexed as in [`SystemMetric::gpus`].
+pub type GpuLoads = [f32; GPU_CARDS];
+
+/// Sums the loads of some processes on each card.
+pub fn gpu_loads(rows: &[(ProcKey, GpuLoads)], members: &[ProcKey]) -> GpuLoads {
+    let mut sum = GpuLoads::default();
+    for (_, loads) in rows.iter().filter(|(key, _)| members.contains(key)) {
+        for (sum, load) in sum.iter_mut().zip(loads) {
+            *sum += load;
+        }
+    }
+    sum
+}
+
 /// Resource usage by one process over a sampling interval.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -54,7 +74,7 @@ pub struct ProcUsage {
     pub private_working_set: u64,
     pub ready_threads: u32,
     pub threads: u32,
-    /// Utilization of the busiest GPU engine, as a percentage.
+    /// Utilization of the busiest GPU engine across all cards, as a percentage.
     pub gpu_percent: f32,
     pub gpu_memory_bytes: u64,
     /// Network traffic from kernel events in full mode, otherwise zero.
@@ -76,6 +96,8 @@ pub struct ProcMeta {
     /// Working directory when first detected, queried only for agents. It can be missing or change
     /// later, so it only hints at the project. Excluded from recordings.
     pub directory: Option<String>,
+    /// Agent session this process was started from, read once from its environment.
+    pub inherited: Inherited,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -98,10 +120,15 @@ pub struct DiskMetric {
 impl DiskMetric {
     /// Formats drive letters as `C:` and leaves other IDs such as `nvme0n1` unchanged.
     pub fn name(&self) -> String {
-        let mut chars = self.label.chars();
+        Self::name_for_label(&self.label)
+    }
+
+    /// Format a drive selection even when the current sample lacks that drive.
+    pub fn name_for_label(label: &str) -> String {
+        let mut chars = label.chars();
         match (chars.next(), chars.next()) {
             (Some(letter), None) if letter.is_ascii_alphabetic() => format!("{letter}:"),
-            _ => self.label.clone(),
+            _ => label.to_owned(),
         }
     }
 }
@@ -245,9 +272,15 @@ pub struct Frame {
     pub time_ms: u64,
     pub interval_s: f32,
     pub system: SystemMetric,
-    /// Active processes plus the collector itself, so its overhead stays visible.
+    /// Active processes plus the collector itself, so its overhead stays visible. On Windows, this
+    /// includes processes that exited during the interval, with the processor load of their last
+    /// moments.
     pub usage: Vec<(ProcKey, ProcUsage)>,
     pub churn: Vec<ChurnGroup>,
+    /// Load of processes on each card of a computer with several. Processes without any are
+    /// missing. Empty despite a load in [`ProcUsage::gpu_percent`] if the source does not tell the
+    /// cards apart.
+    pub gpu_loads: Vec<(ProcKey, GpuLoads)>,
 }
 
 impl SystemMetric {

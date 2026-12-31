@@ -17,4 +17,4 @@ mon-model = { path = "../../crates/model" }
 mon-runtime = { path = "../../crates/runtime" }
 
 [dependencies]
-mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }
+mon-ipc = { path = "../../crates/ipc" }

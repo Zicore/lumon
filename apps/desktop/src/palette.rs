@@ -65,6 +65,9 @@ fn entries(app: &App) -> Vec<Entry> {
         note: "Action",
         command,
     };
+    if crate::agents::available(app) {
+        list.insert(1, page(icon::BOLT, "Agents", Page::Agents));
+    }
     if crate::computers::available(app) {
         list.insert(0, page(icon::COMPUTER, "Computers", Page::Computers));
     }

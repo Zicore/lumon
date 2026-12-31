@@ -11,6 +11,15 @@ pub struct Key {
     pub start_time: u64,
 }
 
+/// Session of a coding agent.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AgentSession {
+    #[prost(string, tag = "1")]
+    pub agent: String,
+    #[prost(string, tag = "2")]
+    pub id: String,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Meta {
     #[prost(message, optional, tag = "1")]
@@ -28,6 +37,12 @@ pub struct Meta {
     pub command: Option<String>,
     #[prost(string, optional, tag = "7")]
     pub directory: Option<String>,
+    /// Agent sessions from the inherited environment, under the same condition.
+    #[prost(message, repeated, tag = "8")]
+    pub agent_sessions: Vec<AgentSession>,
+    /// The process hides its environment, so missing sessions prove nothing.
+    #[prost(bool, tag = "9")]
+    pub partial_environment: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

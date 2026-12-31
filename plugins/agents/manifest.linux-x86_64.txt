@@ -1,0 +1,7 @@
+id=agents
+name=Agents
+version=0.1.0
+contract=3
+platform=linux-x86_64
+entry=mon-plugin-agents
+capabilities=agents.sessions

@@ -15,4 +15,4 @@ mon-platform-windows = { path = "../../crates/platform-windows" }
 mon-runtime = { path = "../../crates/runtime" }
 
 [dependencies]
-mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }
+mon-ipc = { path = "../../crates/ipc" }

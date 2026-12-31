@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Runs the extension host process tests and the remote extension integration test
+    Runs the extension host process tests and the integration tests of the remote and agents extensions
     under a dedicated standard account.
 
 .NOTES
@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 
 $workspace = Split-Path -Parent $PSScriptRoot
 # Each package and test target pair launches real extensions.
-$tests = @(@('mon-plugin', 'host'), @('mon-remote-plugin', 'chain'))
+$tests = @(@('mon-plugin', 'host'), @('mon-remote-plugin', 'chain'), @('mon-agents-plugin', 'chain'))
 $programs = foreach ($test in $tests) {
     $package, $name = $test
     $artifacts = cargo test --manifest-path (Join-Path $workspace 'Cargo.toml') -p $package --test $name --no-run --message-format=json

@@ -159,7 +159,7 @@ pub fn run(options: &Options) -> Result<(), String> {
             "uplink: key {}{}",
             uplink.pin().short(),
             if options.share_commands {
-                " | sends command lines and working directories"
+                " | sends command lines, working directories and agent sessions"
             } else {
                 " | names and values only"
             }
@@ -186,7 +186,11 @@ pub fn run(options: &Options) -> Result<(), String> {
         }
         if let Some(recorder) = &mut recorder {
             recorder
-                .record(&frame, |key| collector.catalog.get(key).cloned())
+                .record(
+                    &frame,
+                    |key| collector.catalog.get(key).cloned(),
+                    |key| collector.catalog.evidence(key),
+                )
                 .map_err(|error| format!("recording: {error}"))?;
         }
         if let Some(uplink) = &uplink {

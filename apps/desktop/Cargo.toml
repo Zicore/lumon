@@ -15,7 +15,7 @@ path = "src/main.rs"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 mon-collect = { path = "../../crates/collect" }
 mon-diagnose = { path = "../../crates/diagnose" }
-mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }
+mon-ipc = { path = "../../crates/ipc" }
 mon-model = { path = "../../crates/model" }
 mon-plugin = { path = "../../crates/plugin" }
 mon-recorder = { path = "../../crates/recorder" }

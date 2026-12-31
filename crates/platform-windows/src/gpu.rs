@@ -367,6 +367,14 @@ impl Adapters {
             .collect()
     }
 
+    /// Counter identifiers in the order returned by [`Adapters::read`], as in [`luid_key`].
+    pub fn keys(&self) -> Vec<String> {
+        self.list
+            .iter()
+            .map(|adapter| adapter.key.clone())
+            .collect()
+    }
+
     /// Readings by adapter. `loads` contains GPU counter data keyed by [`luid_key`]. NVML
     /// supplies additional readings for cards with matching PCI addresses.
     pub fn read(

@@ -58,9 +58,9 @@ on incoming readings still apply after authentication.
 ## 4. Data transfer and limits
 
 The [uplink](../../crates/remote/src/uplink.rs) sends machine information,
-process names and readings. It strips command lines and working directories
-from both live data and requested recordings unless the runner starts with
-`--share-commands`.
+process names and readings. It strips command lines, working directories and
+agent session IDs from both live data and requested recordings unless the
+runner starts with `--share-commands`.
 
 - The hub allows four concurrent sign-ins, eight devices and one connection
   per device. The message size limit is 1 MiB, or 4 KiB before approval.
@@ -90,3 +90,50 @@ restricts outbound connections to local and private networks.
 
 `-Action Remove` removes the service and keeps recordings. Add `-Purge` to
 also remove stored data and the service account created by the installer.
+
+## 6. Agents extension
+
+The [Agents extension](../../apps/agents-plugin/src/main.rs) adds a page that
+shows what the coding agents on this computer are working on. It is off by
+default. Processes supply the facts: who started what, since when and with
+which load. The extension adds titles, states and the purpose of each call. The
+page stays usable without them and always shows load that belongs to no agent.
+
+- **Data flow.** With the capability `agents.sessions`, the app names the running
+  agents by process, session ID and settings folder. The extension replies with
+  a report. It uses no network, starts nothing and never changes session files.
+- **What it reads.** Claude Code and Codex write one JSON file per session. The
+  extension searches the default folders, those in its own `CLAUDE_CONFIG_DIR`
+  and `CODEX_HOME`, those named in the command lines of running agents and
+  those listed in `agents.txt` in its data directory. The programs that name a
+  folder end soon, so the extension keeps the last 16 folders in
+  `found-folders.txt` in the same place. The environment of an agent contains
+  credentials. Lumon takes only the session ID from it.
+- **Privacy.** Known secret patterns are removed and texts shortened before they
+  leave the extension. The app keeps the latest report in memory only. It does
+  not enter recordings and never reaches other computers. Past moments and
+  remote computers therefore show programs without titles.
+- **Limits.** Session files can grow to hundreds of megabytes. The extension reads
+  the last 6 MiB of a file, then only what is appended, at most 6 MiB per pass
+  every 1.5 seconds. It skips lines above 4 MiB. A report holds up to
+  64 agents with 16 calls each.
+- **Formats.** The files are internal to the agents and can change at any time.
+  Unknown entries are skipped and missing details stay empty.
+- **Names.** A session started by another tool has no title, and its request
+  often begins with a quote or general instructions. The Git branch recorded in
+  the session file then names the work. Without a telling branch, the page shows
+  the project and worktree.
+- **Processor.** The load of the whole processor and those of the programs are
+  separate readings. If the programs add up to more, the page says so instead of
+  scaling them, so that the bar matches the rows of the agents and tasks.
+- **Graphics card.** Each program counts with the engine it uses most, as in Task
+  Manager. Programs on different engines can add up to more than the load the driver
+  reports for the card. The page then says so instead of scaling the shares.
+  Each card has its own bar, since load on one says nothing about another. Recordings
+  before format 8 do not tell the cards apart. The page then shows the loads of all
+  cards together and compares them with none.
+- **Linux.** The page needs the working directory of an agent to name its project
+  and reads it once. Load per program is not available for graphics cards, so the
+  page shows the load of the card without the programs behind it.
+- **Display only.** The page itself changes nothing. Actions on a program stay in
+  its details.

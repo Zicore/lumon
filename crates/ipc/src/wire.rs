@@ -8,7 +8,7 @@ use mon_model::{Frame, ProcKey, ProcMeta, ProcUsage};
 use serde::{Deserialize, Serialize};
 
 /// Increment for every change to the message format.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 /// Maximum message size. The baseline with the diagnostic window fits well within this limit.
 pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 
@@ -116,6 +116,7 @@ mod tests {
                 session: 1,
                 command: Some("demo.exe --flag".to_string()),
                 directory: None,
+                inherited: Default::default(),
             }],
             frames: vec![Frame {
                 time_ms: 1_000,

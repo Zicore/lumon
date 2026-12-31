@@ -24,13 +24,15 @@ impl Window {
         }
     }
 
-    /// Drops metadata for exited processes absent from all retained frames.
+    /// Drops metadata for exited processes, except those in retained frames or needed to tell where
+    /// the others came from.
     pub fn prune(&self, catalog: &mut Catalog, live: &[ProcKey]) {
         let mut keep: HashSet<ProcKey> = live.iter().copied().collect();
         for frame in &self.frames {
             keep.extend(frame.usage.iter().map(|(key, _)| *key));
             keep.extend(frame.churn.iter().filter_map(|group| group.parent));
         }
+        let keep = catalog.with_evidence(keep);
         catalog.retain(|key| keep.contains(key));
     }
 
@@ -145,6 +147,7 @@ mod tests {
             session: 0,
             command: None,
             directory: None,
+            inherited: Default::default(),
         }
     }
 
@@ -173,6 +176,7 @@ mod tests {
                     },
                 )],
                 churn: Vec::new(),
+                gpu_loads: Vec::new(),
             });
         }
         assert_eq!(window.frames.len(), KEEP_FRAMES);

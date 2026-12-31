@@ -297,6 +297,32 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             used as f32 / total.max(1) as f32,
             colors(ui.ctx()).disk,
         );
+        if kit::expand_button(ui, bar, &drive) {
+            let share = used as f32 / total.max(1) as f32;
+            crate::chart_view::bars_from(
+                ui,
+                &drive,
+                Some(t("This computer").to_owned()),
+                vec![
+                    (
+                        t("In use").into(),
+                        format!(
+                            "{} · {}",
+                            bytes(used as f64),
+                            crate::chart_view::Unit::Percent.format(share * 100.0)
+                        ),
+                        share,
+                        colors(ui.ctx()).disk,
+                    ),
+                    (
+                        t("Free").into(),
+                        bytes(free as f64),
+                        1.0 - share,
+                        colors(ui.ctx()).memory,
+                    ),
+                ],
+            );
+        }
     }
     ui.add_space(6.0);
 
@@ -608,6 +634,29 @@ fn list(app: &mut App, ui: &mut egui::Ui, state: &ScanState) {
                     node.size as f32 / total,
                     colors(ui.ctx()).disk,
                 );
+                if kit::compact_expand_button(
+                    ui,
+                    rect,
+                    pos2(rect.left() + 12.0, rect.center().y),
+                    &node.name,
+                ) {
+                    let share = node.size as f32 / total;
+                    crate::chart_view::bars_from(
+                        ui,
+                        &current.name,
+                        Some(t("This computer").to_owned()),
+                        vec![(
+                            node.name.clone(),
+                            format!(
+                                "{} · {}",
+                                bytes(node.size as f64),
+                                crate::chart_view::Unit::Percent.format(share * 100.0)
+                            ),
+                            share,
+                            colors(ui.ctx()).disk,
+                        )],
+                    );
+                }
                 if response.clicked() {
                     app.storage.selected = Some(child);
                 }
@@ -717,7 +766,8 @@ fn map(app: &mut App, ui: &mut egui::Ui, state: &ScanState, height: f32) {
         &items,
         current.size as f64,
         app.storage.selected,
-        &|value| bytes(value),
+        &format!("{} · {}", t("Storage"), current.name),
+        Some(t("This computer").to_owned()),
     );
     if let Some(item) = interaction.clicked {
         app.storage.selected = Some(item);

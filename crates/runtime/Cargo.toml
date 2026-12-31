@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 mon-collect = { path = "../collect" }
 mon-diagnose = { path = "../diagnose" }
-mon-ipc = { version = "0.1.0", path = "../ipc" }
+mon-ipc = { path = "../ipc" }
 mon-model = { path = "../model" }
 mon-recorder = { path = "../recorder" }
 

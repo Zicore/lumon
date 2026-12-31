@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use mon_model::{DiskMetric, SystemMetric};
+use mon_model::{DiskMetric, GpuLoads, SystemMetric};
 use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
@@ -371,6 +371,8 @@ pub struct GpuProcessReader {
     query: Handle,
     engines: Counter,
     memory: Option<Counter>,
+    /// Identifiers of the cards in system order, as in [`crate::gpu::Adapters::keys`].
+    cards: Vec<String>,
     /// Memory used on each GPU, an upper bound for per-process readings.
     adapters: Option<Counter>,
     /// System memory shared with each GPU.
@@ -383,7 +385,10 @@ unsafe impl Send for GpuProcessReader {}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct GpuProcess {
+    /// Busiest engine across all cards.
     pub percent: f32,
+    /// Busiest engine on each card, in system order.
+    pub cards: GpuLoads,
     pub memory_bytes: u64,
 }
 
@@ -446,8 +451,44 @@ fn plausible_process_memory(value: f64, adapter_usage: Option<f64>) -> bool {
 /// Allow for the time difference between process and adapter readings.
 const ADAPTER_SLACK_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 
+/// Loads per process and adapter from the instances of the engine counter. As in Task Manager, the
+/// busiest engine counts.
+fn engine_loads(instances: &[(String, f64)], cards: &[String]) -> GpuReading {
+    let mut reading = GpuReading::default();
+    let mut per_process: HashMap<(u32, &str), f64> = HashMap::new();
+    // For each adapter, sum each engine's usage across processes and take the busiest engine.
+    let mut per_engine: HashMap<&str, f64> = HashMap::new();
+    for (instance, value) in instances {
+        if let Some(pid) = pid_of(instance) {
+            *per_process.entry((pid, engine_of(instance))).or_default() += *value;
+            *per_engine.entry(engine_of(instance)).or_default() += *value;
+        }
+    }
+    let mut card_of: HashMap<&str, usize> = HashMap::new();
+    for (engine, value) in per_engine {
+        let Some(key) = luid_of(engine) else {
+            continue;
+        };
+        if let Some(card) = cards.iter().position(|card| *card == key) {
+            card_of.insert(engine, card);
+        }
+        let load = reading.adapters.entry(key).or_default();
+        load.percent = Some(load.percent.unwrap_or(0.0).max(value as f32));
+    }
+    for ((pid, engine), value) in per_process {
+        let entry = reading.processes.entry(pid).or_default();
+        entry.percent = entry.percent.max(value as f32);
+        let card = card_of.get(engine).copied();
+        if let Some(load) = card.and_then(|card| entry.cards.get_mut(card)) {
+            *load = load.max(value as f32);
+        }
+    }
+    reading
+}
+
 impl GpuProcessReader {
-    pub fn new() -> Option<Self> {
+    /// `cards` names the cards in system order. See [`crate::gpu::Adapters::keys`].
+    pub fn new(cards: Vec<String>) -> Option<Self> {
         let mut query = std::ptr::null_mut();
         if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
             return None;
@@ -461,6 +502,7 @@ impl GpuProcessReader {
             query,
             engines,
             memory,
+            cards,
             adapters,
             adapters_shared,
             scratch: Vec::new(),
@@ -469,32 +511,11 @@ impl GpuProcessReader {
     }
 
     pub fn read(&mut self) -> GpuReading {
-        let mut reading = GpuReading::default();
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
-            return reading;
+            return GpuReading::default();
         }
         self.engines.instances(&mut self.scratch, &mut self.buffer);
-        // Use each process's busiest engine, as Task Manager does.
-        let mut per_engine: HashMap<(u32, &str), f64> = HashMap::new();
-        // For each adapter, sum each engine's usage across processes and take the busiest engine.
-        let mut adapter_engines: HashMap<&str, f64> = HashMap::new();
-        for (instance, value) in &self.scratch {
-            if let Some(pid) = pid_of(instance) {
-                *per_engine.entry((pid, engine_of(instance))).or_default() += *value;
-                *adapter_engines.entry(engine_of(instance)).or_default() += *value;
-            }
-        }
-        for ((pid, _), value) in per_engine {
-            let entry = reading.processes.entry(pid).or_default();
-            entry.percent = entry.percent.max(value as f32);
-        }
-        for (engine, value) in adapter_engines {
-            let Some(key) = luid_of(engine) else {
-                continue;
-            };
-            let load = reading.adapters.entry(key).or_default();
-            load.percent = Some(load.percent.unwrap_or(0.0).max(value as f32));
-        }
+        let mut reading = engine_loads(&self.scratch, &self.cards);
         let mut adapter_usage: HashMap<String, f64> = HashMap::new();
         if let Some(adapters) = &self.adapters {
             adapters.instances(&mut self.scratch, &mut self.buffer);
@@ -540,8 +561,8 @@ impl Drop for GpuProcessReader {
 #[cfg(test)]
 mod tests {
     use super::{
-        GpuProcessReader, SystemReader, adapter_of, drive_space, engine_of, fixed_drives, pid_of,
-        plausible_process_memory,
+        GpuProcessReader, SystemReader, adapter_of, drive_space, engine_loads, engine_of,
+        fixed_drives, pid_of, plausible_process_memory,
     };
 
     #[test]
@@ -599,8 +620,34 @@ mod tests {
     }
 
     #[test]
+    fn loads_are_told_apart_by_card_and_engine() {
+        let engine = |pid: u32, card: u32, engine: u32| {
+            format!("pid_{pid}_luid_0x00000000_0x0000FB3{card}_phys_0_eng_{engine}_engtype_3D")
+        };
+        let cards = ["luid_0x00000000_0x0000fb30", "luid_0x00000000_0x0000fb31"];
+        let instances = [
+            (engine(1, 0, 0), 30.0),
+            (engine(1, 1, 0), 50.0),
+            (engine(1, 1, 3), 20.0),
+            (engine(2, 0, 0), 12.0),
+            // An adapter outside the list, such as a software renderer.
+            (engine(3, 7, 0), 9.0),
+        ];
+        let reading = engine_loads(&instances, &cards.map(str::to_string));
+        let load = |pid: u32| {
+            let process = reading.processes[&pid];
+            (process.percent, process.cards)
+        };
+        assert_eq!(load(1), (50.0, [30.0, 50.0, 0.0, 0.0]));
+        assert_eq!(load(2), (12.0, [12.0, 0.0, 0.0, 0.0]));
+        assert_eq!(load(3), (9.0, [0.0; 4]));
+        assert_eq!(reading.adapters[cards[0]].percent, Some(42.0));
+        assert_eq!(reading.adapters[cards[1]].percent, Some(50.0));
+    }
+
+    #[test]
     fn gpu_process_reader_stays_within_budget_when_present() {
-        let Some(mut reader) = GpuProcessReader::new() else {
+        let Some(mut reader) = GpuProcessReader::new(Vec::new()) else {
             return;
         };
         std::thread::sleep(Duration::from_millis(300));

@@ -137,9 +137,7 @@ fn capture(
     // Import metadata so historical frames retain their agent associations.
     if let Ok(state) = shared.read() {
         for meta in state.catalog.iter() {
-            if !collector.catalog.contains(&meta.key) {
-                collector.catalog.insert(meta.clone());
-            }
+            collector.catalog.merge(meta);
         }
     }
 
@@ -222,6 +220,9 @@ fn capture(
             if ticks.is_multiple_of(CATALOG_CLEANUP_TICKS) {
                 cleanup_catalog(&mut state, &mut collector.catalog);
                 published.retain(|key| collector.catalog.contains(key));
+                if let Some(publisher) = &publisher {
+                    publisher.prune(|keep| collector.catalog.with_evidence(keep));
+                }
             }
             state.tick_ms = begin.elapsed().as_secs_f32() * 1000.0;
             status = status_of(&state);

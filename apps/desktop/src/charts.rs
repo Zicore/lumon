@@ -1,13 +1,14 @@
 //! Time series and sparklines. Keep the worst value per pixel over long intervals so short spikes
 //! stay visible.
 
+use crate::chart_view::{Mark, Plot, Unit};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, pos2};
 use mon_model::Frame;
 
 use crate::theme::{colors, regular, semibold, with_alpha};
 
 /// A gap this long breaks the line, for example during a system freeze.
-const GAP_MS: u64 = 4_000;
+pub const GAP_MS: u64 = 4_000;
 
 #[derive(Clone, Copy)]
 pub struct TimeRange {
@@ -113,6 +114,7 @@ pub fn auto_max(
 }
 
 pub struct Track<'a> {
+    pub unit: Unit,
     pub title: &'a str,
     pub value_text: String,
     pub color: Color32,
@@ -122,6 +124,14 @@ pub struct Track<'a> {
     pub value: &'a dyn Fn(&Frame) -> f32,
     /// Threshold line marking unusually high values.
     pub threshold: Option<f32>,
+}
+
+impl Track<'_> {
+    fn snapshot(&self, frames: &[Frame], range: TimeRange) -> Plot {
+        let mut detail = Plot::frames(frames, range, self.value, self.color, self.unit, self.max);
+        detail.threshold = self.threshold;
+        detail
+    }
 }
 
 /// Shared performance chart with header, scale, grid, time axis and time selection. Leave gaps for
@@ -135,7 +145,7 @@ pub fn panel(
     cursor: Option<u64>,
     live: bool,
     height: f32,
-    format: &dyn Fn(f32) -> String,
+    context: &str,
     empty_text: &str,
 ) -> TrackInput {
     let (rect, response) = ui.allocate_exact_size(
@@ -159,7 +169,7 @@ pub fn panel(
         palette.ink,
     );
     painter.text(
-        pos2(rect.right() - 14.0, rect.top() + 10.0),
+        pos2(rect.right() - 42.0, rect.top() + 10.0),
         Align2::RIGHT_TOP,
         &track.value_text,
         semibold(19.0),
@@ -245,8 +255,16 @@ pub fn panel(
         response.clone().on_hover_text_at_pointer(format!(
             "{}: {}",
             crate::i18n::t(track.title),
-            value.map_or_else(|| "–".to_string(), format)
+            value.map_or_else(|| "–".to_string(), |v| track.unit.format(v))
         ));
+    }
+    if crate::kit::expand_button(ui, rect.shrink(10.0), crate::i18n::t(track.title)) {
+        let title = if context.is_empty() {
+            crate::i18n::t(track.title).to_owned()
+        } else {
+            format!("{} · {context}", crate::i18n::t(track.title))
+        };
+        track.snapshot(frames, range).open(ui, &title, cursor);
     }
     crate::kit::describe(
         ui,
@@ -347,28 +365,35 @@ pub fn draw_series(
             .iter()
             .map(|point| pos2(point.x, scale(point.y)))
             .collect();
-        // Fade the fill from strong at the curve to almost transparent at the bottom.
-        let (top, bottom) = if painter.ctx().theme() == egui::Theme::Light {
-            (with_alpha(color, 78), with_alpha(color, 12))
-        } else {
-            (with_alpha(color, 64), with_alpha(color, 10))
-        };
-        let mut mesh = egui::Mesh::default();
-        for (index, point) in points.iter().enumerate() {
-            mesh.colored_vertex(*point, top);
-            mesh.colored_vertex(pos2(point.x, plot.bottom()), bottom);
-            if index > 0 {
-                let base = index as u32 * 2;
-                mesh.add_triangle(base - 2, base - 1, base);
-                mesh.add_triangle(base - 1, base, base + 1);
-            }
+        draw_segment(&painter, plot, points, color);
+    }
+}
+
+pub fn draw_segment(painter: &egui::Painter, plot: Rect, points: Vec<Pos2>, color: Color32) {
+    if points.is_empty() {
+        return;
+    }
+    // Fade the fill from strong at the curve to almost transparent at the bottom.
+    let (top, bottom) = if painter.ctx().theme() == egui::Theme::Light {
+        (with_alpha(color, 78), with_alpha(color, 12))
+    } else {
+        (with_alpha(color, 64), with_alpha(color, 10))
+    };
+    let mut mesh = egui::Mesh::default();
+    for (index, point) in points.iter().enumerate() {
+        mesh.colored_vertex(*point, top);
+        mesh.colored_vertex(pos2(point.x, plot.bottom()), bottom);
+        if index > 0 {
+            let base = index as u32 * 2;
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base - 1, base, base + 1);
         }
-        painter.add(Shape::mesh(mesh));
-        if points.len() >= 2 {
-            painter.add(Shape::line(points, Stroke::new(1.75, color)));
-        } else if let Some(point) = points.first() {
-            painter.circle_filled(*point, 1.5, color);
-        }
+    }
+    painter.add(Shape::mesh(mesh));
+    if points.len() >= 2 {
+        painter.add(Shape::line(points, Stroke::new(1.75, color)));
+    } else if let Some(point) = points.first() {
+        painter.circle_filled(*point, 1.5, color);
     }
 }
 
@@ -380,6 +405,7 @@ pub fn draw_axis(painter: &egui::Painter, plot: Rect, y: f32, range: TimeRange, 
         .find(|step| span / step <= 6)
         .unwrap_or(3600);
     let mut back = 0;
+    let mut next_label = plot.right() + 5.0;
     while back <= span {
         let time = range.to_ms.saturating_sub(back * 1000);
         let x = range.x(plot, time);
@@ -400,7 +426,10 @@ pub fn draw_axis(painter: &egui::Painter, plot: Rect, y: f32, range: TimeRange, 
             plot.left(),
             (plot.right() - galley.size().x).max(plot.left()),
         );
-        painter.galley(pos2(left, y), galley, color);
+        if left + galley.size().x + 4.0 <= next_label {
+            painter.galley(pos2(left, y), galley, color);
+            next_label = left;
+        }
         back += step;
     }
 }
@@ -427,7 +456,17 @@ pub fn draw_sparkline(
             )
         })
         .collect();
-    painter.add(Shape::line(points, Stroke::new(1.25, color)));
+    if points.iter().all(|p| p.y.is_finite()) {
+        painter.add(Shape::line(points, Stroke::new(1.25, color)));
+        return;
+    }
+    for run in points.split(|point| !point.y.is_finite()) {
+        if run.len() >= 2 {
+            painter.add(Shape::line(run.to_vec(), Stroke::new(1.25, color)));
+        } else if let Some(point) = run.first() {
+            painter.circle_filled(*point, 1.0, color);
+        }
+    }
 }
 
 /// Horizontal bar showing a proportion.
@@ -458,6 +497,7 @@ pub fn track_stack(
     live: bool,
     label_width: f32,
     track_height: f32,
+    incident: Option<(u64, u64, Color32)>,
 ) -> TrackInput {
     let width = ui.available_width();
     let height = track_height * tracks.len() as f32 + 18.0;
@@ -479,6 +519,18 @@ pub fn track_stack(
             pos2(plot.right(), top + track_height - 5.0),
         );
         draw_track(&painter, label, area, track, frames, range);
+        if crate::kit::expand_button(ui, label.shrink(3.0), crate::i18n::t(track.title)) {
+            let mut detail = track.snapshot(frames, range);
+            if let Some((start, end, color)) = incident {
+                detail.marks.push(Mark {
+                    start,
+                    end,
+                    color,
+                    label: crate::i18n::t("Incident").into(),
+                });
+            }
+            detail.open(ui, crate::i18n::t(track.title), cursor);
+        }
     }
     draw_axis(&painter, plot, plot.bottom() + 3.0, range, live);
     if let Some(pointer) = response.hover_pos()

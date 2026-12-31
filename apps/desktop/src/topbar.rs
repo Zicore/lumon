@@ -116,7 +116,7 @@ fn groups(app: &App, context: &egui::Context) -> Vec<Group> {
                     .sensors
                     .as_ref()
                     .and_then(|sensors| sensors.cpu_c)
-                    .unwrap_or(0.0)
+                    .unwrap_or(f32::NAN)
             }),
         });
     }
@@ -165,7 +165,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if position > 0 {
                 divider(ui);
             }
-            if draw_group(ui, group, app.page == group.page).clicked() {
+            if draw_group(app, ui, group, app.page == group.page).clicked() {
                 open = Some(group.page);
             }
         }
@@ -348,7 +348,7 @@ fn live_pill(app: &App, ui: &mut egui::Ui) -> bool {
     clicked
 }
 
-fn draw_group(ui: &mut egui::Ui, group: &Group, current: bool) -> egui::Response {
+fn draw_group(app: &App, ui: &mut egui::Ui, group: &Group, current: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(GROUP_WIDTH, 38.0), Sense::click());
     let painter = ui.painter_at(rect);
     if response.hovered() || current {
@@ -414,6 +414,44 @@ fn draw_group(ui: &mut egui::Ui, group: &Group, current: bool) -> egui::Response
                 [visual.left_bottom(), visual.right_bottom()],
                 Stroke::new(1.0, colors(ui.ctx()).ink_faint),
             );
+        }
+    }
+    if kit::compact_expand_button(
+        ui,
+        rect,
+        pos2(visual.left() - 14.0, visual.center().y),
+        t(group.label),
+    ) {
+        use crate::chart_view::{self, Unit};
+        match &group.visual {
+            Visual::Spark(values) => chart_view::spark(
+                ui,
+                app,
+                t(group.label),
+                values,
+                group.color,
+                if group.page == Page::Sensors {
+                    Unit::Celsius
+                } else {
+                    Unit::Rate
+                },
+                1.0,
+            ),
+            Visual::Share(share) => chart_view::bars(
+                ui,
+                app,
+                t(group.label),
+                vec![(
+                    t(group.label).into(),
+                    if group.value == "–" {
+                        group.value.clone()
+                    } else {
+                        Unit::Percent.format(share * 100.0)
+                    },
+                    *share,
+                    group.color,
+                )],
+            ),
         }
     }
     kit::describe(

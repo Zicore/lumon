@@ -12,7 +12,7 @@ use mon_platform_linux::reader::Reader;
 use mon_platform_linux::snapshot::{SystemRaw, cpu_percent, system_metric};
 
 use crate::activity::is_active;
-use crate::catalog::{Catalog, display_name};
+use crate::catalog::{Catalog, Details, agent_name, display_name};
 
 struct Previous {
     ticks: u64,
@@ -97,9 +97,21 @@ impl Collector {
         let system_now = self.reader.system()?;
         self.reader.processes(&mut self.samples)?;
         let reader = &self.reader;
-        let added = self
-            .catalog
-            .observe(&self.samples, |pid| reader.command_line(pid));
+        let added = self.catalog.observe(&self.samples, |key| Details {
+            command: reader.command_line(key.pid),
+            inherited: reader.inherited(key.pid),
+        });
+        // The directory of an agent names the project it works on.
+        for key in &added {
+            let directory = self
+                .catalog
+                .get(key)
+                .filter(|meta| agent_name(&meta.name, meta.command.as_deref()).is_some())
+                .and_then(|_| reader.working_directory(key.pid));
+            if let Some(directory) = directory {
+                self.catalog.set_directory(key, directory);
+            }
+        }
         let mut system = match &self.system {
             Some(before) => system_metric(before, &system_now, interval),
             // The first tick has no baseline. Usage is zero, but memory and CPU count are accurate.
@@ -188,6 +200,7 @@ impl Collector {
             system,
             usage: usage_rows,
             churn,
+            gpu_loads: Vec::new(),
         })
     }
 
@@ -259,6 +272,28 @@ mod tests {
             "MemTotal: 1000 kB\nMemAvailable: 250 kB\n",
         );
         root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_agents_carry_their_working_directory() {
+        let root = fake_proc("directories");
+        for (pid, name) in [(100, "claude"), (101, "bash")] {
+            process(&root, pid, 1, name, 0, 500);
+            std::os::unix::fs::symlink("/work/web-shop", root.join(format!("{pid}/cwd"))).unwrap();
+        }
+        let mut collector = Collector::with_reader(Reader::at(&root, Constants::default()));
+        collector.tick().unwrap();
+        let directory = |pid| {
+            let key = ProcKey {
+                pid,
+                start_time: 500,
+            };
+            collector.catalog.get(&key).unwrap().directory.clone()
+        };
+        assert_eq!(directory(100).as_deref(), Some("/work/web-shop"));
+        assert_eq!(directory(101), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -38,8 +38,6 @@ const CLIENT_QUEUE: usize = 16;
 const PIPE_BUFFER: u32 = 1 << 20;
 /// Maximum amount read per [`Follower::poll`] call. The rest waits for the next call.
 const READ_PER_POLL: usize = 4 << 20;
-/// How often to prune metadata for exited processes outside the window.
-const PRUNE_EVERY: u64 = 60;
 /// How often pending pipe operations check for cancellation.
 const CHECK_MS: u32 = 100;
 
@@ -72,22 +70,14 @@ impl Window {
         })
     }
 
-    /// Keep metadata for live processes, those in the window and their ancestors.
-    fn prune(&mut self) {
+    /// Live processes and those in the window.
+    fn processes(&self) -> HashSet<ProcKey> {
         let mut keep: HashSet<ProcKey> = self.live.iter().copied().collect();
         for frame in &self.frames {
             keep.extend(frame.usage.iter().map(|(key, _)| *key));
             keep.extend(frame.churn.iter().filter_map(|group| group.parent));
         }
-        let mut pending: Vec<ProcKey> = keep.iter().copied().collect();
-        while let Some(key) = pending.pop() {
-            if let Some(parent) = self.metas.get(&key).and_then(|meta| meta.parent)
-                && keep.insert(parent)
-            {
-                pending.push(parent);
-            }
-        }
-        self.metas.retain(|key, _| keep.contains(key));
+        keep
     }
 }
 
@@ -163,9 +153,6 @@ impl Publisher {
         window.live.clone_from(&live);
         window.usage.clone_from(&usage);
         window.status = status.clone();
-        if window.seq.is_multiple_of(PRUNE_EVERY) {
-            window.prune();
-        }
         if window.clients.is_empty() {
             return;
         }
@@ -187,6 +174,15 @@ impl Publisher {
                 }
             }
         });
+    }
+
+    /// Drops metadata new readers don't need. `related` adds the processes that show where the live
+    /// ones and those in the window came from.
+    pub fn prune(&self, related: impl FnOnce(HashSet<ProcKey>) -> HashSet<ProcKey>) {
+        if let Ok(mut window) = self.state.window.lock() {
+            let keep = related(window.processes());
+            window.metas.retain(|key, _| keep.contains(key));
+        }
     }
 
     /// Publishes status without a new frame, e.g. after a failed tick. Connected readers see the
@@ -513,6 +509,7 @@ mod tests {
             session: 1,
             command: None,
             directory: None,
+            inherited: Default::default(),
         }
     }
 

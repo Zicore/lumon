@@ -5,6 +5,7 @@ use mon_collect::Mode;
 
 use crate::app::App;
 use crate::i18n::{self, t, tf};
+use crate::kit;
 use crate::theme::{colors, icon, icons, regular, semibold};
 
 /// Show extension status and resource usage. Enabling an extension requires a separate action.
@@ -88,6 +89,17 @@ fn extensions(app: &mut App, ui: &mut egui::Ui) {
             .plugin
             .as_ref()
             .is_some_and(|plugin| plugin.state() == &State::Running);
+        if manifest
+            .capabilities
+            .contains(&mon_plugin::manifest::Capability::AgentSessions)
+        {
+            ui.indent(("agents", index), |ui| {
+                kit::faint(
+                    ui,
+                    t("Adds the Agents page: what the agents on this computer are working on, with their tests and builds. Reads the local session files of Claude Code and Codex. The texts stay on this computer and are not recorded."),
+                );
+            });
+        }
         if let (true, Some(state)) = (running, &entry.remote) {
             let confirm = app
                 .extensions
@@ -102,6 +114,17 @@ fn extensions(app: &mut App, ui: &mut egui::Ui) {
     if let Some((index, on)) = toggle {
         app.extensions
             .set_enabled(index, on, std::time::Instant::now());
+        if on
+            && app
+                .extensions
+                .agents()
+                .is_some_and(|agents| std::ptr::eq(agents, &app.extensions.entries[index]))
+        {
+            app.set_status(
+                t("The Agents page is now in the navigation").to_string(),
+                true,
+            );
+        }
     }
     for (index, action) in requests {
         match action {

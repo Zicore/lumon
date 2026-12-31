@@ -16,6 +16,7 @@ use mon_recorder::load;
 use mon_runtime::{now_ms, recordings_dir};
 
 use crate::app::{App, Page};
+use crate::chart_view::{self, Mark, Plot, Series, Unit};
 use crate::charts::{TimeRange, draw_axis};
 use crate::data::Review;
 use crate::i18n::{self, t, tf};
@@ -378,27 +379,56 @@ pub struct Lane {
     pub cells: Vec<f32>,
 }
 
+/// All lanes use the same half-open intervals. The final interval also
+/// contains the right endpoint, including the newest frame in a live view.
+struct LaneColumn {
+    start_ms: u64,
+    count: u32,
+    sample_ms: u64,
+}
+
+pub struct LaneChart {
+    pub lanes: Vec<Lane>,
+    columns: Vec<LaneColumn>,
+    metric: LaneMetric,
+    range: TimeRange,
+}
+
 pub fn build_lanes(
     frames: &[Frame],
     catalog: &Catalog,
     range: TimeRange,
     columns: usize,
     metric: LaneMetric,
-) -> Vec<Lane> {
+) -> LaneChart {
     let start = frames.partition_point(|frame| frame.time_ms < range.from_ms);
-    let span = range.to_ms.saturating_sub(range.from_ms).max(1) as f32;
+    let span = range.to_ms.saturating_sub(range.from_ms);
+    let columns = (columns as u64).min(span).max(1) as usize;
+    let mut intervals: Vec<_> = (0..columns)
+        .map(|i| LaneColumn {
+            start_ms: range.from_ms
+                + (u128::from(span) * i as u128).div_ceil(columns as u128) as u64,
+            count: 0,
+            sample_ms: 0,
+        })
+        .collect();
     let mut owners: HashMap<ProcKey, Owner> = HashMap::new();
     let mut cache: HashMap<ProcKey, Option<ProcKey>> = HashMap::new();
     let mut lanes: HashMap<ProcKey, Vec<f32>> = HashMap::new();
-    let mut frames_in_column = vec![0u32; columns];
+    let mut column = 0;
 
     for frame in &frames[start..] {
         if frame.time_ms > range.to_ms {
             break;
         }
-        let column =
-            ((frame.time_ms - range.from_ms) as f32 / span * (columns - 1) as f32) as usize;
-        frames_in_column[column] += 1;
+        while intervals
+            .get(column + 1)
+            .is_some_and(|next| next.start_ms <= frame.time_ms)
+        {
+            column += 1;
+        }
+        intervals[column].count += 1;
+        intervals[column].sample_ms = frame.time_ms;
         for (key, usage) in &frame.usage {
             let value = metric.value(usage);
             if value <= 0.01 {
@@ -433,8 +463,8 @@ pub fn build_lanes(
             continue;
         };
         // Average samples when several seconds share a column.
-        for (cell, count) in cells.iter_mut().zip(&frames_in_column) {
-            *cell /= (*count).max(1) as f32;
+        for (cell, interval) in cells.iter_mut().zip(&intervals) {
+            *cell /= interval.count.max(1) as f32;
         }
         let total: f32 = cells.iter().sum();
         match by_label.entry(owner.label.clone()) {
@@ -462,7 +492,12 @@ pub fn build_lanes(
             .then_with(|| left.owner.label.cmp(&right.owner.label))
     });
     result.truncate(MAX_LANES);
-    result
+    LaneChart {
+        lanes: result,
+        columns: intervals,
+        metric,
+        range,
+    }
 }
 
 fn cell_color(value: f32, full: f32, color: Color32) -> Color32 {
@@ -642,6 +677,8 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
         to_ms: now,
     };
     let mut chosen = None;
+    let title = t("Timeline of the last 24 hours");
+    let mut expand = false;
     egui::Frame::new()
         .fill(palette.raised)
         .stroke(Stroke::new(1.0, palette.line))
@@ -663,6 +700,7 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
                     incomplete(ui, note);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    expand = kit::expand_inline(ui, title);
                     for (label, color) in [
                         ("Heat load", palette.heat),
                         ("Hang", palette.critical),
@@ -828,16 +866,16 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
                     .filter(|bucket| bucket.time_ms.abs_diff(time) <= 2 * BUCKET_MS);
                 let text = match nearest {
                     Some(bucket) => format!(
-                        "{}\n{} {} %  ·  {} {} %  ·  {} {} ms\n{}",
+                        "{}\n{} {} %\n{} {} %\n{} {} ms\n{}",
                         theme::clock_short(bucket.time_ms),
-                        t("CPU"),
+                        t("CPU (1 min average)"),
                         i18n::decimal(f64::from(bucket.cpu), 0),
-                        t("Memory"),
+                        t("RAM (1 min average)"),
                         bucket.memory.map_or_else(
                             || "–".to_string(),
                             |memory| i18n::decimal(f64::from(memory), 0)
                         ),
-                        t("Response time"),
+                        t("Response time (1 min maximum)"),
                         bucket
                             .response_ms
                             .map_or_else(|| "–".to_string(), |ms| i18n::decimal(f64::from(ms), 0)),
@@ -852,7 +890,57 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
             {
                 chosen = Some(range.time(plot, pointer.x));
             }
-            kit::describe(ui, &response, t("Timeline of the last 24 hours"));
+            if expand {
+                let series = |label: &str, color, read: fn(&Bucket) -> f32| Series {
+                    label: t(label).into(),
+                    color,
+                    samples: buckets
+                        .iter()
+                        .filter(|b| (from..=now).contains(&b.time_ms))
+                        .map(|b| (b.time_ms, read(b)))
+                        .collect(),
+                };
+                let mut detail = Plot::new(
+                    range,
+                    Unit::Percent,
+                    100.0,
+                    series("CPU (1 min average)", palette.cpu, |b| b.cpu),
+                );
+                detail
+                    .series
+                    .push(series("RAM (1 min average)", palette.memory, |b| {
+                        b.memory.unwrap_or(f32::NAN)
+                    }));
+                detail.gap_ms = 2 * BUCKET_MS;
+                detail.note = app.incidents.overview_note.clone();
+                detail.source = Some(app.source().name.clone());
+                detail.response_ms = buckets
+                    .iter()
+                    .filter_map(|b| Some((b.time_ms, b.response_ms?)))
+                    .collect();
+                for incident in &app.incidents.list {
+                    let (label, color) = match incident.symptom {
+                        Symptom::Hang => ("Hang", palette.critical),
+                        Symptom::Heat => ("Heat load", palette.heat),
+                    };
+                    detail.marks.push(Mark {
+                        start: incident.start_ms,
+                        end: incident.end_ms,
+                        color,
+                        label: t(label).into(),
+                    });
+                }
+                if let Some((start, end)) = app.incidents.window {
+                    detail.marks.push(Mark {
+                        start,
+                        end,
+                        color: palette.accent,
+                        label: t("Activity").into(),
+                    });
+                }
+                detail.open(ui, title, app.cursor_ms);
+            }
+            kit::describe(ui, &response, title);
         });
     if let Some(time) = chosen {
         open_period(app, time);
@@ -888,6 +976,7 @@ fn activity(app: &mut App, ui: &mut egui::Ui) {
         .index_at(app.cursor_ms)
         .map(|index| frames[index].system.probes.sched_normal_ms);
     let track = crate::charts::Track {
+        unit: crate::chart_view::Unit::Milliseconds,
         title: t("Response time"),
         value_text: current.map_or_else(String::new, |value| {
             format!("{} ms", i18n::decimal(f64::from(value), 0))
@@ -908,6 +997,7 @@ fn activity(app: &mut App, ui: &mut egui::Ui) {
         live,
         LABEL_WIDTH,
         48.0,
+        None,
     );
     if let Some(time) = input.set_cursor {
         app.cursor_ms = Some(time);
@@ -916,6 +1006,7 @@ fn activity(app: &mut App, ui: &mut egui::Ui) {
 
 /// Application tracks with a resource selector above them.
 pub fn lanes_with_selector(app: &mut App, ui: &mut egui::Ui) {
+    let mut expand = false;
     ui.horizontal(|ui| {
         kit::section_title(ui, "By application");
         ui.add_space(8.0);
@@ -928,119 +1019,220 @@ pub fn lanes_with_selector(app: &mut App, ui: &mut egui::Ui) {
                 app.lane_metric = metric;
             }
         }
+        let title = format!("{} · {}", t("By application"), t(app.lane_metric.title()));
+        expand = kit::expand_inline(ui, &title);
     });
-    lanes(app, ui);
-}
-
-fn lanes(app: &mut App, ui: &mut egui::Ui) {
     let width = ui.available_width();
     let range = app.range();
     let plot_width = (width - LABEL_WIDTH).max(10.0);
     let columns = (plot_width.min(range.seconds().max(10) as f32) as usize).max(2);
     let frames = app.data.source_frames();
     let metric = app.lane_metric;
-    let lanes = build_lanes(frames, app.data.source_catalog(), range, columns, metric);
-    let largest = lanes
-        .iter()
-        .flat_map(|lane| lane.cells.iter().copied())
-        .fold(0.0, f32::max);
-    let full = metric.full_value(largest);
+    let chart = build_lanes(frames, app.data.source_catalog(), range, columns, metric);
+    let live = !app.is_frozen() && !app.is_reviewing();
+    chart.draw(ui, &mut app.cursor_ms, false, live);
+    if expand {
+        let title = format!("{} · {}", t("By application"), t(metric.title()));
+        chart_view::open(ui, &title, app.cursor_ms, None, move |ui, cursor| {
+            chart.draw(ui, cursor, true, false);
+        });
+    }
+}
 
-    let height = LANE_HEIGHT * lanes.len().max(1) as f32 + 20.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    let plot = Rect::from_min_max(
-        pos2(rect.left() + LABEL_WIDTH, rect.top()),
-        pos2(rect.right(), rect.bottom() - 18.0),
-    );
-    if lanes.is_empty() {
-        painter.text(
-            pos2(plot.left() + 8.0, rect.top() + 4.0),
-            Align2::LEFT_TOP,
-            t("No data in this period"),
-            regular(12.5),
-            colors(ui.ctx()).ink_soft,
-        );
+// Group boundaries need not fall on whole seconds.
+fn lane_time(ms: u64) -> String {
+    let clock = theme::clock(ms);
+    let fraction = ms % 1000;
+    if fraction == 0 {
+        return clock;
     }
-    for (position, lane) in lanes.iter().enumerate() {
-        let top = rect.top() + LANE_HEIGHT * position as f32;
-        painter
-            .with_clip_rect(Rect::from_min_size(
-                pos2(rect.left(), top),
-                vec2(LABEL_WIDTH - 8.0, LANE_HEIGHT),
-            ))
-            .text(
-                pos2(rect.left(), top + LANE_HEIGHT / 2.0),
-                Align2::LEFT_CENTER,
-                &lane.owner.label,
-                regular(12.5),
-                colors(ui.ctx()).ink,
-            );
-        let band = Rect::from_min_max(
-            pos2(plot.left(), top + 2.0),
-            pos2(plot.right(), top + LANE_HEIGHT - 2.0),
-        );
-        painter.rect_filled(band, CornerRadius::same(2), colors(ui.ctx()).sunken);
-        let cell_width = band.width() / lane.cells.len().max(1) as f32;
-        for (column, value) in lane.cells.iter().enumerate() {
-            if *value < 0.05 {
-                continue;
-            }
-            let left = band.left() + column as f32 * cell_width;
-            painter.rect_filled(
-                Rect::from_min_max(
-                    pos2(left, band.top()),
-                    pos2((left + cell_width).max(left + 1.0), band.bottom()),
-                ),
-                CornerRadius::ZERO,
-                cell_color(*value, full, metric.color(ui.ctx())),
-            );
-        }
+    let separator = if i18n::is_german() { ',' } else { '.' };
+    format!("{clock}{separator}{fraction:03}")
+}
+
+impl LaneChart {
+    fn edge(&self, plot: Rect, index: usize) -> f32 {
+        self.columns
+            .get(index)
+            .map_or(plot.right(), |col| self.range.x(plot, col.start_ms))
     }
-    draw_axis(
-        &painter,
-        plot,
-        plot.bottom() + 3.0,
-        range,
-        !app.is_frozen() && !app.is_reviewing(),
-    );
-    if let Some(cursor) = app.cursor_ms {
-        let x = range.x(plot, cursor);
-        painter.line_segment(
-            [pos2(x, plot.top()), pos2(x, plot.bottom())],
-            Stroke::new(1.5, colors(ui.ctx()).ink),
-        );
+
+    fn column_at(&self, plot: Rect, x: f32) -> usize {
+        self.columns
+            .partition_point(|col| self.range.x(plot, col.start_ms) <= x)
+            .saturating_sub(1)
     }
-    let mut hover_text = None;
-    if let Some(pointer) = response.hover_pos()
-        && plot.contains(pointer)
-    {
-        let lane_index = ((pointer.y - rect.top()) / LANE_HEIGHT) as usize;
-        if let Some(lane) = lanes.get(lane_index) {
-            let share = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 0.9999);
-            let column = (share * lane.cells.len() as f32) as usize;
-            let ago = range.to_ms.saturating_sub(range.time(plot, pointer.x)) / 1000;
-            hover_text = Some(tf(
+
+    // Rounding the inverse projection at a boundary can put the cursor
+    // one millisecond before the cell under the pointer.
+    fn cursor_time(&self, plot: Rect, x: f32) -> u64 {
+        let index = self.column_at(plot, x);
+        let last = self
+            .columns
+            .get(index + 1)
+            .map_or(self.range.to_ms, |next| next.start_ms - 1);
+        self.range
+            .time(plot, x)
+            .clamp(self.columns[index].start_ms, last)
+    }
+
+    fn tooltip(&self, lane: &Lane, index: usize, enlarged: bool) -> String {
+        let col = &self.columns[index];
+        let value = self.metric.text(lane.cells[index]);
+        let name = &lane.owner.label;
+        match col.count {
+            0 => format!("{name} · {}", t("No data")),
+            1 if enlarged => format!("{name} · {} · {value}", lane_time(col.sample_ms)),
+            1 => tf(
                 "{}\n{}, {} ago",
                 &[
-                    &lane.owner.label,
-                    &metric.text(lane.cells[column]),
-                    &theme::duration(ago),
+                    name,
+                    &value,
+                    &theme::duration(self.range.to_ms.saturating_sub(col.sample_ms) / 1000),
                 ],
-            ));
+            ),
+            _ => {
+                let end = self
+                    .columns
+                    .get(index + 1)
+                    .map_or(self.range.to_ms, |next| next.start_ms);
+                format!(
+                    "{name} · {}–{} · {}",
+                    lane_time(col.start_ms),
+                    lane_time(end),
+                    tf("Average {}", &[&value])
+                )
+            }
         }
     }
-    if let Some(pointer) = response.interact_pointer_pos()
-        && plot.contains(pointer)
-        && (response.dragged() || response.clicked())
-    {
-        app.cursor_ms = Some(range.time(plot, pointer.x));
-    }
-    if response.double_clicked() {
-        app.cursor_ms = None;
-    }
-    if let Some(text) = hover_text {
-        response.on_hover_text_at_pointer(text);
+
+    fn draw(&self, ui: &mut egui::Ui, cursor: &mut Option<u64>, enlarged: bool, live: bool) {
+        let width = ui.available_width();
+        let lanes = &self.lanes;
+        let range = self.range;
+        let metric = self.metric;
+        let lane_height = if enlarged {
+            ((ui.available_height() - 25.0) / lanes.len().max(1) as f32).max(16.0)
+        } else {
+            LANE_HEIGHT
+        };
+        let largest = lanes
+            .iter()
+            .flat_map(|lane| lane.cells.iter().copied())
+            .fold(0.0, f32::max);
+        let full = metric.full_value(largest);
+
+        let height = lane_height * lanes.len().max(1) as f32 + 20.0;
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let plot = Rect::from_min_max(
+            pos2(rect.left() + LABEL_WIDTH, rect.top()),
+            pos2(rect.right(), rect.bottom() - 18.0),
+        );
+        if lanes.is_empty() {
+            painter.text(
+                pos2(plot.left() + 8.0, rect.top() + 4.0),
+                Align2::LEFT_TOP,
+                t("No data in this period"),
+                regular(12.5),
+                colors(ui.ctx()).ink_soft,
+            );
+        }
+        for (position, lane) in lanes.iter().enumerate() {
+            let top = rect.top() + lane_height * position as f32;
+            painter
+                .with_clip_rect(Rect::from_min_size(
+                    pos2(rect.left(), top),
+                    vec2(LABEL_WIDTH - 8.0, lane_height),
+                ))
+                .text(
+                    pos2(rect.left(), top + lane_height / 2.0),
+                    Align2::LEFT_CENTER,
+                    &lane.owner.label,
+                    regular(12.5),
+                    colors(ui.ctx()).ink,
+                );
+            let band = Rect::from_min_max(
+                pos2(plot.left(), top + 2.0),
+                pos2(plot.right(), top + lane_height - 2.0),
+            );
+            painter.rect_filled(band, CornerRadius::same(2), colors(ui.ctx()).sunken);
+            for (column, value) in lane.cells.iter().enumerate() {
+                if *value < 0.05 {
+                    continue;
+                }
+                let left = self.edge(band, column);
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(left, band.top()),
+                        pos2(self.edge(band, column + 1), band.bottom()),
+                    ),
+                    CornerRadius::ZERO,
+                    cell_color(*value, full, metric.color(ui.ctx())),
+                );
+            }
+        }
+        if enlarged {
+            // Space whole-second labels at least a second apart. A single
+            // sample has no intervals and gets just the left-hand label.
+            let span = range.to_ms.saturating_sub(range.from_ms);
+            let intervals = if span == 0 {
+                0
+            } else {
+                range.seconds().clamp(1, 4)
+            };
+            for i in 0..=intervals {
+                let time = range.from_ms + span * i / intervals.max(1);
+                painter.text(
+                    pos2(range.x(plot, time), plot.bottom() + 3.0),
+                    if i == 0 {
+                        Align2::LEFT_TOP
+                    } else if i == intervals {
+                        Align2::RIGHT_TOP
+                    } else {
+                        Align2::CENTER_TOP
+                    },
+                    if span < 1000 {
+                        lane_time(time)
+                    } else {
+                        theme::clock(time)
+                    },
+                    regular(12.0),
+                    colors(ui.ctx()).ink_soft,
+                );
+            }
+        } else {
+            draw_axis(&painter, plot, plot.bottom() + 3.0, range, live);
+        }
+        if let Some(cursor) = *cursor {
+            let x = range.x(plot, cursor);
+            painter.line_segment(
+                [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                Stroke::new(1.5, colors(ui.ctx()).ink),
+            );
+        }
+        let mut hover_text = None;
+        if let Some(pointer) = response.hover_pos()
+            && plot.contains(pointer)
+        {
+            let lane_index = ((pointer.y - rect.top()) / lane_height) as usize;
+            if let Some(lane) = lanes.get(lane_index) {
+                let column = self.column_at(plot, pointer.x);
+                hover_text = Some(self.tooltip(lane, column, enlarged));
+            }
+        }
+        if let Some(pointer) = response.interact_pointer_pos()
+            && plot.contains(pointer)
+            && (response.dragged() || response.clicked())
+        {
+            *cursor = Some(self.cursor_time(plot, pointer.x));
+        }
+        if response.double_clicked() {
+            *cursor = None;
+        }
+        if let Some(text) = hover_text {
+            response.on_hover_text_at_pointer(text);
+        }
     }
 }
 
@@ -1418,6 +1610,7 @@ mod tests {
                 session: 0,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             }],
             ..HistoryAnswer::default()
         }
@@ -1641,6 +1834,100 @@ mod tests {
         frame.system.cpu_percent = cpu;
         frame.system.probes.sched_normal_ms = cpu / 10.0;
         frame
+    }
+
+    #[test]
+    fn enlarged_lane_axis_keeps_short_recordings_distinct_and_readable() {
+        use super::{LaneMetric, TimeRange, build_lanes, lane_time};
+        use eframe::egui::{self, Shape};
+
+        let context = egui::Context::default();
+        crate::theme::install(&context);
+        let start = 120_000;
+        for offsets in [
+            &[0][..],
+            &[0, 250],
+            &[0, 1000],
+            &[0, 1000, 2000],
+            &[0, 1000, 2000, 3000],
+            &[0, 15_000, 30_000, 45_000, 60_000],
+        ] {
+            let times: Vec<_> = offsets.iter().map(|offset| start + offset).collect();
+            let mut data = part(1, "sample", &times);
+            let mut catalog = mon_collect::catalog::Catalog::default();
+            catalog.insert(data.metas.pop().unwrap());
+            data.frames[0].usage[0].1.cpu_percent = 10.0;
+            let range = TimeRange {
+                from_ms: start,
+                to_ms: *times.last().unwrap(),
+            };
+            let chart = build_lanes(&data.frames, &catalog, range, 10, LaneMetric::Cpu);
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(924.0);
+                ui.set_height(350.0);
+                chart.draw(ui, &mut None, true, false);
+            });
+            output.textures_delta.clear();
+            let mut labels = Vec::new();
+            let mut right = 0.0;
+            for shape in &output.shapes {
+                if let Shape::Text(text) = &shape.shape
+                    && text.galley.text().contains(':')
+                {
+                    assert!(text.pos.x > right);
+                    right = text.pos.x + text.galley.size().x;
+                    labels.push(text.galley.text());
+                }
+            }
+            assert_eq!(labels, times.into_iter().map(lane_time).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn lane_spikes_match_the_drawn_interval_and_tooltip_through_the_right_edge() {
+        use super::{LaneMetric, TimeRange, build_lanes};
+        use crate::theme::clock;
+        use eframe::egui::{Rect, pos2, vec2};
+
+        let range = TimeRange {
+            from_ms: 120_000,
+            to_ms: 180_000,
+        };
+        let times: Vec<_> = (0..=60).map(|s| range.from_ms + s * 1000).collect();
+        let mut data = part(1, "sample", &times);
+        let mut catalog = mon_collect::catalog::Catalog::default();
+        catalog.insert(data.metas.pop().unwrap());
+        let plot = Rect::from_min_size(pos2(170.0, 0.0), vec2(913.0, 50.0));
+        for (second, index, expected) in [(30, 30, 80.0), (60, 59, 40.0)] {
+            data.frames[second].usage[0].1.cpu_percent = 80.0;
+            let chart = build_lanes(&data.frames, &catalog, range, 60, LaneMetric::Cpu);
+            let lane = &chart.lanes[0];
+            let x = range.x(plot, times[second]);
+            assert_eq!(chart.column_at(plot, x), index);
+            assert_eq!(chart.cursor_time(plot, x), times[second]);
+            assert_eq!(chart.edge(plot, index), range.x(plot, times[index]));
+            assert_eq!(chart.edge(plot, index + 1), range.x(plot, times[index + 1]));
+            assert_eq!(lane.cells[index], expected);
+            assert_eq!(lane.cells[index - 1], 0.0);
+            let tip = chart.tooltip(lane, index, true);
+            assert!(tip.contains(&clock(times[second])), "{tip}");
+            if second == 60 {
+                // Both the 59 s and 60 s samples belong to the final cell.
+                assert!(
+                    tip.contains(&format!(
+                        "{}–{} · Average 40.0 %",
+                        clock(times[59]),
+                        clock(times[60])
+                    )),
+                    "{tip}"
+                );
+            } else {
+                assert!(tip.contains("80.0 %"), "{tip}");
+                assert_eq!(chart.column_at(plot, x - 0.1), 29);
+                assert_eq!(lane.cells[31], 0.0);
+            }
+            data.frames[second].usage[0].1.cpu_percent = 0.0;
+        }
     }
 
     #[test]

@@ -115,11 +115,8 @@ impl Data {
         self.received_at = Some(std::time::Instant::now());
         self.catalog.set_platform(state.catalog.platform());
         for meta in state.catalog.iter() {
-            if !self.catalog.contains(&meta.key) {
-                self.catalog.insert(meta.clone());
-            }
+            self.catalog.merge(meta);
         }
-        self.tree.clone_from(&state.tree);
         self.report.clone_from(&state.report);
         self.tcp.clone_from(&state.tcp);
         self.mode.clone_from(&state.mode);
@@ -134,6 +131,9 @@ impl Data {
             .is_multiple_of(CATALOG_CLEANUP_GENERATIONS)
             .then(|| state.live.clone());
         drop(state);
+        // This catalog also knows what was recorded before the capture began. Build the rows from
+        // it, as every other view does.
+        self.tree = build_tree(&self.live, &self.catalog, &self.live_usage);
 
         if self.frames.len() > MAX_FRAMES + 300 {
             let excess = self.frames.len() - MAX_FRAMES;
@@ -167,22 +167,15 @@ impl Data {
         true
     }
 
-    /// Keep live and historical processes and their ancestors. Otherwise the catalog would grow
-    /// with every process for as long as the window stays open.
+    /// Keep live and historical processes and everything that shows where they came from. Otherwise
+    /// the catalog would grow with every process for as long as the window stays open.
     fn clean_catalog(&mut self, live: &[ProcKey]) {
         let mut keep: HashSet<ProcKey> = live.iter().copied().collect();
         for frame in &self.frames {
             keep.extend(frame.usage.iter().map(|(key, _)| *key));
             keep.extend(frame.churn.iter().filter_map(|group| group.parent));
         }
-        let mut pending: Vec<ProcKey> = keep.iter().copied().collect();
-        while let Some(key) = pending.pop() {
-            if let Some(parent) = self.catalog.get(&key).and_then(|meta| meta.parent)
-                && keep.insert(parent)
-            {
-                pending.push(parent);
-            }
-        }
+        let keep = self.catalog.with_evidence(keep);
         self.catalog.retain(|key| keep.contains(key));
     }
 
@@ -234,16 +227,10 @@ impl Data {
 
         let frame = &frames[index];
         let usage: HashMap<ProcKey, ProcUsage> = frame.usage.iter().copied().collect();
-        // Include ancestors to keep load attributed to the right application.
-        let mut live: HashSet<ProcKey> = usage.keys().copied().collect();
-        let mut pending: Vec<ProcKey> = live.iter().copied().collect();
-        while let Some(key) = pending.pop() {
-            if let Some(parent) = self.source_catalog().get(&key).and_then(|meta| meta.parent)
-                && live.insert(parent)
-            {
-                pending.push(parent);
-            }
-        }
+        // Include ancestors to keep load attributed to the right application or agent.
+        let live = self
+            .source_catalog()
+            .with_starters(usage.keys().copied().collect());
         let live: Vec<ProcKey> = live.into_iter().collect();
         let tree = build_tree(&live, self.source_catalog(), &usage);
         self.cursor_report = report;
@@ -268,16 +255,9 @@ impl Data {
             Some(index) => {
                 let usage: HashMap<ProcKey, ProcUsage> =
                     self.source_frames()[index].usage.iter().copied().collect();
-                let mut live: HashSet<ProcKey> = usage.keys().copied().collect();
-                let mut pending: Vec<ProcKey> = live.iter().copied().collect();
-                while let Some(key) = pending.pop() {
-                    if let Some(parent) =
-                        self.source_catalog().get(&key).and_then(|meta| meta.parent)
-                        && live.insert(parent)
-                    {
-                        pending.push(parent);
-                    }
-                }
+                let live = self
+                    .source_catalog()
+                    .with_starters(usage.keys().copied().collect());
                 (live.into_iter().collect::<Vec<_>>(), usage)
             }
             None => (self.live.clone(), self.live_usage.clone()),
@@ -304,6 +284,16 @@ impl Data {
         } else {
             &self.tree
         }
+    }
+
+    /// Resource use per process now or at the selected time.
+    pub fn usage_at(&self, cursor: Option<u64>) -> HashMap<ProcKey, ProcUsage> {
+        if cursor.is_none() && self.review.is_none() && !self.live_usage.is_empty() {
+            return self.live_usage.clone();
+        }
+        self.index_at(cursor).map_or_else(HashMap::new, |index| {
+            self.source_frames()[index].usage.iter().copied().collect()
+        })
     }
 
     pub fn active_report(&self, cursor: Option<u64>) -> &Report {

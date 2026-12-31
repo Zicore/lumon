@@ -1368,6 +1368,7 @@ mod tests {
                 session: 1,
                 command: Some(command.to_string()),
                 directory: None,
+                inherited: Default::default(),
             },
         )
     }

@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use mon_model::{ProcKey, ProcSample};
+use mon_model::{Inherited, ProcKey, ProcSample};
 
 use crate::procfs::{
     ProcStatm, parse_cmdline, parse_meminfo, parse_net_dev, parse_proc_io, parse_proc_stat,
@@ -35,6 +35,8 @@ pub struct Reader {
     seen: HashMap<ProcKey, Known>,
     /// Command lines collected with processes first seen this tick.
     commands: HashMap<u32, String>,
+    /// Agent sessions of the same processes, if any.
+    inherited: HashMap<u32, Inherited>,
     tick: u64,
     /// Test hook that runs between the first `stat` read and the remaining process files.
     #[cfg(test)]
@@ -79,6 +81,7 @@ impl Reader {
             known: HashMap::new(),
             seen: HashMap::new(),
             commands: HashMap::new(),
+            inherited: HashMap::new(),
             tick: 0,
             #[cfg(test)]
             between: None,
@@ -151,6 +154,7 @@ impl Reader {
     pub fn processes(&mut self, samples: &mut Vec<ProcSample>) -> Result<(), String> {
         samples.clear();
         self.commands.clear();
+        self.inherited.clear();
         self.tick += 1;
         let entries = fs::read_dir(&self.root)
             .map_err(|error| format!("{}: {error}", self.root.display()))?;
@@ -219,14 +223,17 @@ impl Reader {
             },
         };
         // For new processes, include the command line in the same identity check.
-        let command = if known.is_none() {
+        let (command, inherited) = if known.is_none() {
             more = true;
             directory.push("cmdline");
             let bytes = fs::read(&*directory).ok();
             directory.pop();
-            bytes.and_then(|bytes| parse_cmdline(&bytes))
+            (
+                bytes.and_then(|bytes| parse_cmdline(&bytes)),
+                read_inherited(directory),
+            )
         } else {
-            None
+            (None, None)
         };
         if more {
             self.read_in(directory, "stat").ok()?;
@@ -236,6 +243,9 @@ impl Reader {
         }
         if let Some(command) = command {
             self.commands.insert(key.pid, command);
+        }
+        if let Some(inherited) = inherited {
+            self.inherited.insert(key.pid, inherited);
         }
         self.seen.insert(
             key,
@@ -258,6 +268,18 @@ impl Reader {
     /// have none.
     pub fn command_line(&self, pid: u32) -> Option<String> {
         self.commands.get(&pid).cloned()
+    }
+
+    /// Agent session a process first seen on the last tick was started from. Unknown for other
+    /// users' processes.
+    pub fn inherited(&self, pid: u32) -> Inherited {
+        self.inherited.get(&pid).cloned().unwrap_or_default()
+    }
+
+    /// Working directory, readable for the user's own processes.
+    pub fn working_directory(&self, pid: u32) -> Option<String> {
+        let link = fs::read_link(self.root.join(format!("{pid}/cwd"))).ok()?;
+        link.into_os_string().into_string().ok()
     }
 
     /// Boot ID. It changes on every reboot and remains stable across clock adjustments that can
@@ -294,6 +316,24 @@ impl Reader {
         }
         (counted > 0).then(|| (total / f64::from(counted)) as f32)
     }
+}
+
+/// Finds the agent session in `environ`. The file also holds credentials, so the copy is wiped and
+/// only the session ID is kept.
+fn read_inherited(directory: &mut PathBuf) -> Option<Inherited> {
+    directory.push("environ");
+    let bytes = fs::read(&*directory).ok();
+    directory.pop();
+    let mut bytes = bytes?;
+    let found = Inherited::from_environment(&bytes);
+    bytes.fill(0);
+    // Keep the compiler from dropping the wipe before the buffer is freed.
+    std::hint::black_box(&bytes);
+    // Only Windows hides the environment of MSYS programs. Here a short one is complete.
+    Some(Inherited {
+        partial: false,
+        ..found
+    })
 }
 
 /// CPU model from the x86 `model name` field, with repeated spaces collapsed. ARM kernels often
@@ -362,6 +402,10 @@ mod tests {
         write("1/stat", PID1.lines().next().unwrap());
         write("1/statm", "5602 3162 2130 286 0 607 0\n");
         write("1/cmdline", "/sbin/init\0splash\0");
+        write(
+            "1/environ",
+            "HOME=/\0CLAUDE_CODE_MESSAGING_TOKEN=secret\0CLAUDE_CODE_SESSION_ID=session-0001\0",
+        );
         // Only the process directory remains.
         fs::create_dir_all(root.join("4711")).unwrap();
         // This entry is unrelated to any process.
@@ -383,6 +427,11 @@ mod tests {
         assert_eq!(init.read_bytes, 0, "io nicht lesbar");
         assert_eq!(reader.command_line(1).as_deref(), Some("/sbin/init splash"));
         assert_eq!(reader.command_line(4711), None);
+        let inherited = reader.inherited(1);
+        assert_eq!(inherited.sessions.len(), 1);
+        assert_eq!(inherited.sessions[0].id, "session-0001");
+        assert!(!inherited.partial);
+        assert_eq!(reader.inherited(4711), Inherited::default());
         fs::remove_dir_all(root).unwrap();
     }
 

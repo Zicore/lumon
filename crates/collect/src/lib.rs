@@ -5,6 +5,7 @@ pub mod catalog;
 #[cfg(windows)]
 pub mod collector;
 pub mod linux;
+mod origins;
 pub mod redact;
 pub mod tree;
 

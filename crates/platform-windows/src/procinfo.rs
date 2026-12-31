@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use mon_model::ProcKey;
+use mon_model::{Inherited, ProcKey};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
@@ -14,12 +14,19 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
 const PROCESS_BASIC_INFORMATION: i32 = 0;
+const PROCESS_IMAGE_FILE_NAME: i32 = 27;
 const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
-/// 64-bit offsets for `PEB.ProcessParameters` and its `CurrentDirectory.DosPath` field.
+/// 64-bit offsets for `PEB.ProcessParameters` and its `CurrentDirectory.DosPath`, `Environment`
+/// and `EnvironmentSize` fields.
 const PEB_PROCESS_PARAMETERS: usize = 0x20;
 const PARAMETERS_CURRENT_DIRECTORY: usize = 0x38;
+const PARAMETERS_ENVIRONMENT: usize = 0x80;
+const PARAMETERS_ENVIRONMENT_SIZE: usize = 0x3F0;
+/// Typical environments take 10 to 40 KiB.
+const MAX_ENVIRONMENT_BYTES: usize = 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 32 * 1024;
 const PROCESS_SEQUENCE_NUMBER: i32 = 92;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
@@ -71,27 +78,69 @@ fn read_usize(process: &ProcessHandle, address: usize) -> Option<usize> {
     Some(usize::from_le_bytes(bytes))
 }
 
-/// Reads the working directory from the process environment. It stays unknown without permission
-/// to read process memory, as is common for other users' processes.
-pub fn working_directory(pid: u32) -> Option<String> {
-    let process = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
-    // PROCESS_BASIC_INFORMATION starts with ExitStatus and PebBaseAddress.
-    let mut basic = [0u8; 6 * size_of::<usize>()];
+/// `PROCESS_BASIC_INFORMATION`: exit status, PEB address, affinity, priority, PID and parent PID.
+fn basic_information(process: &ProcessHandle) -> Option<[usize; 6]> {
+    let mut basic = [0usize; 6];
     let mut returned = 0u32;
     let status = unsafe {
         NtQueryInformationProcess(
             process.0,
             PROCESS_BASIC_INFORMATION,
-            basic.as_mut_ptr(),
-            basic.len() as u32,
+            basic.as_mut_ptr().cast(),
+            size_of_val(&basic) as u32,
             &mut returned,
         )
     };
-    if status != 0 {
+    (status == 0).then_some(basic)
+}
+
+/// Address of the process parameters, which hold the working directory and environment.
+fn process_parameters(process: &ProcessHandle) -> Option<usize> {
+    let peb = basic_information(process)?[1];
+    read_usize(process, peb.checked_add(PEB_PROCESS_PARAMETERS)?)
+}
+
+/// Finds the agent session in the process environment. The environment also holds credentials, so
+/// the copy is wiped and only the session ID leaves this function. Without permission to read the
+/// process, or if the PID now belongs to another process, nothing is known.
+pub fn inherited(key: ProcKey) -> Option<Inherited> {
+    let process =
+        ProcessHandle::open(key.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
+    if start_time_of(&process) != Some(key.start_time) {
         return None;
     }
-    let peb = usize::from_le_bytes(basic.get(8..16)?.try_into().ok()?);
-    let parameters = read_usize(&process, peb.checked_add(PEB_PROCESS_PARAMETERS)?)?;
+    let parameters = process_parameters(&process)?;
+    let address = read_usize(&process, parameters.checked_add(PARAMETERS_ENVIRONMENT)?)?;
+    let size = read_usize(
+        &process,
+        parameters.checked_add(PARAMETERS_ENVIRONMENT_SIZE)?,
+    )?;
+    if address == 0 || size == 0 || size > MAX_ENVIRONMENT_BYTES {
+        return None;
+    }
+    let mut block = vec![0u16; size / 2];
+    let mut read = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            process.0,
+            address as *const core::ffi::c_void,
+            block.as_mut_ptr().cast(),
+            block.len() * 2,
+            &mut read,
+        )
+    };
+    let found = (ok != 0 && read == block.len() * 2).then(|| Inherited::from_environment(&block));
+    block.fill(0);
+    // Keep the compiler from dropping the wipe before the buffer is freed.
+    std::hint::black_box(&block);
+    found
+}
+
+/// Reads the working directory from the process environment. It stays unknown without permission
+/// to read process memory, as is common for other users' processes.
+pub fn working_directory(pid: u32) -> Option<String> {
+    let process = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
+    let parameters = process_parameters(&process)?;
     // UNICODE_STRING stores byte length, capacity and a pointer.
     let mut unicode = [0u8; 16];
     read_memory(
@@ -186,7 +235,13 @@ pub fn sequence_number(pid: u32) -> Option<u64> {
 
 /// Start time of a running process, as stored in [`ProcKey`].
 pub fn start_time(pid: u32) -> Option<u64> {
-    let process = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    start_time_of(&ProcessHandle::open(
+        pid,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    )?)
+}
+
+fn start_time_of(process: &ProcessHandle) -> Option<u64> {
     let zero = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -195,6 +250,77 @@ pub fn start_time(pid: u32) -> Option<u64> {
     let ok =
         unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) };
     (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// A process that has exited but whose data Windows still keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retained {
+    pub key: ProcKey,
+    pub parent_pid: u32,
+    pub name: String,
+}
+
+/// Reads a process by its PID even after it has exited, for as long as any process holds a handle
+/// to it. Until then its PID stays taken.
+pub fn retained(pid: u32) -> Option<Retained> {
+    let process = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let start_time = start_time_of(&process)?;
+    let basic = basic_information(&process)?;
+    Some(Retained {
+        key: ProcKey { pid, start_time },
+        parent_pid: u32::try_from(basic[5]).ok()?,
+        name: image_name(&process).unwrap_or_default(),
+    })
+}
+
+/// File name of the executable. Unlike its path, Windows keeps it after the exit.
+fn image_name(process: &ProcessHandle) -> Option<String> {
+    let mut buffer = [0u64; 512];
+    let mut returned = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            PROCESS_IMAGE_FILE_NAME,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut returned,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // UNICODE_STRING contains length, capacity and a pointer into the same buffer.
+    let units = (buffer[0] & 0xFFFF) as usize / 2;
+    let path: Vec<u16> = buffer[2..]
+        .iter()
+        .flat_map(|word| [0, 16, 32, 48].map(|shift| (word >> shift) as u16))
+        .take(units)
+        .collect();
+    let path = String::from_utf16_lossy(&path);
+    path.rsplit('\\')
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// Holds a process open so that its cycle counter stays readable after it exits.
+pub struct Watched(ProcessHandle);
+
+// Any thread may use a process handle.
+unsafe impl Send for Watched {}
+
+impl Watched {
+    /// `None` without access or if the PID belongs to another process by now.
+    pub fn open(key: ProcKey) -> Option<Self> {
+        let process = ProcessHandle::open(key.pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        (start_time_of(&process) == Some(key.start_time)).then_some(Self(process))
+    }
+
+    /// CPU cycles used so far or, after the exit, in total.
+    pub fn cycles(&self) -> Option<u64> {
+        let mut cycles = 0u64;
+        (unsafe { QueryProcessCycleTime(self.0.0, &mut cycles) } != 0).then_some(cycles)
+    }
 }
 
 /// Checks whether the PID still refers to the same process.
@@ -403,6 +529,35 @@ mod tests {
             dir.canonicalize().ok()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_only_the_agent_session_from_another_environment() {
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 4 127.0.0.1 >nul"])
+            .env("CLAUDE_CODE_SESSION_ID", ID)
+            .env("CLAUDE_CODE_MESSAGING_TOKEN", "synthetic-secret")
+            .env_remove("CODEX_THREAD_ID")
+            .spawn()
+            .expect("Kindprozess");
+        let key = ProcKey {
+            pid: child.id(),
+            start_time: super::start_time(child.id()).expect("Startzeit"),
+        };
+        let read = super::inherited(key);
+        let reused = super::inherited(ProcKey {
+            start_time: key.start_time + 1,
+            ..key
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let read = read.expect("lesbar");
+        assert!(!read.partial);
+        assert_eq!(read.sessions.len(), 1, "{read:?}");
+        assert_eq!(read.sessions[0].agent, "claude");
+        assert_eq!(read.sessions[0].id, ID);
+        assert_eq!(reused, None, "andere Startzeit, anderer Prozess");
     }
 
     #[test]

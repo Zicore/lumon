@@ -2,12 +2,15 @@
 
 use eframe::egui::{self, Align2, RichText, Sense, pos2, vec2};
 use mon_collect::catalog::display_name;
-use mon_collect::tree::{Node, NodeKind};
+use mon_collect::tree::{Node, NodeKind, build_flat};
+use mon_model::ProcKey;
 
-use crate::app::App;
+use crate::app::{App, Page};
 use crate::charts::draw_sparkline;
+use crate::data::ProcessView;
 use crate::i18n::t;
 use crate::kit;
+use crate::source::Picked;
 use crate::theme::{bytes, colors, icon, icons, rate, regular, semibold};
 
 fn find_where<'a>(nodes: &'a [Node], test: &impl Fn(&Node) -> bool) -> Option<&'a Node> {
@@ -36,6 +39,23 @@ pub(crate) fn find_node<'a>(roots: &'a [Node], wanted: &Node) -> Option<(&'a Nod
     if let Some(node) = find_where(roots, &|node| same_row(node, wanted)) {
         return Some((node, true));
     }
+    // What an agent left running stays one row while its oldest program, the representative, ends.
+    // Its name changes once the agent that ended is known.
+    if wanted.kind == NodeKind::Orphan {
+        let left_over = |same_name: bool| {
+            find_where(roots, &|node| {
+                node.kind == NodeKind::Orphan
+                    && (!same_name || node.label == wanted.label)
+                    && node
+                        .members
+                        .iter()
+                        .any(|member| wanted.members.contains(member))
+            })
+        };
+        return left_over(true)
+            .or_else(|| left_over(false))
+            .map(|node| (node, false));
+    }
     if wanted.kind != NodeKind::Agent {
         return None;
     }
@@ -59,6 +79,58 @@ pub(crate) fn find_node<'a>(roots: &'a [Node], wanted: &Node) -> Option<(&'a Nod
         find_where(roots, &|node| session(node) && node.key == wanted.key)
     };
     moved.map(|node| (node, false))
+}
+
+/// Finds a selected program that still runs but whose row is gone, for example because its agent was
+/// found and its row joined the agent's. Never picks a row with further programs, since actions
+/// apply to the whole row.
+fn find_program(app: &mut App, selected: &Picked) -> Option<Picked> {
+    // The ungrouped process lists name each process with its PID.
+    if app.process_view != ProcessView::Grouped {
+        app.data.prepare_view(app.cursor_ms, app.process_view);
+        let nodes = app.data.view_nodes(app.cursor_ms, app.process_view);
+        if let Some(node) = find_where(nodes, &|node| same_row(node, selected)) {
+            return Some(app.data.pick(node));
+        }
+    }
+    let running = |key: &ProcKey| {
+        app.data
+            .active_tree(app.cursor_ms)
+            .iter()
+            .any(|root| root.members.contains(key))
+    };
+    let (key, moved) = match selected.kind {
+        NodeKind::Orphan => (*selected.members.iter().find(|key| running(key))?, true),
+        NodeKind::Application => (selected.key, true),
+        NodeKind::Process => (selected.key, false),
+        NodeKind::Agent | NodeKind::System => return None,
+    };
+    if !running(&key) {
+        return None;
+    }
+    // The Agents page shows single programs that the process list groups.
+    let wanted = |node: &Node| {
+        if moved {
+            node.key == key
+        } else {
+            same_row(node, selected)
+        }
+    };
+    let board = crate::agents::prepare(app);
+    let shown = board
+        .nodes()
+        .find_map(|node| find_where(std::slice::from_ref(node), &wanted))
+        .map(|node| app.data.pick(node));
+    let found = shown.or_else(|| {
+        let usage = app.data.usage_at(app.cursor_ms);
+        build_flat(&[key], app.data.source_catalog(), &usage)
+            .first()
+            .map(|node| app.data.pick(node))
+    });
+    if moved {
+        app.selection.clone_from(&found);
+    }
+    found
 }
 
 fn row(ui: &mut egui::Ui, glyph: &str, title: &str, value: String) -> egui::Response {
@@ -135,10 +207,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let found = find_node(app.data.active_tree(app.cursor_ms), &selected);
-    let live = found.map(|(node, _)| app.data.pick(node));
+    let mut live = found.map(|(node, _)| app.data.pick(node));
     // Follow the selection when it changes rows so the tables highlight the right one.
     if found.is_some_and(|(_, same)| !same) {
         app.selection.clone_from(&live);
+    }
+    if live.is_none() {
+        live = find_program(app, &selected);
     }
     let node = live.clone().unwrap_or_else(|| selected.clone());
 
@@ -169,9 +244,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if node.kind == NodeKind::Orphan {
         ui.label(
-            RichText::new(t("Parent process has exited"))
-                .font(regular(12.0))
-                .color(colors(ui.ctx()).warning),
+            RichText::new(t(
+                "The agent that started this has ended or could not be found",
+            ))
+            .font(regular(12.0))
+            .color(colors(ui.ctx()).warning),
         );
     }
 
@@ -179,11 +256,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let (spark, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     draw_sparkline(
         &ui.painter_at(spark),
-        spark,
+        egui::Rect::from_min_max(spark.min, spark.max - vec2(27.0, 0.0)),
         &series,
         3.0,
         colors(ui.ctx()).cpu,
     );
+    let title = format!("{} · {}", t("CPU history"), node.label);
+    if kit::expand_button(ui, spark, &title) {
+        crate::chart_view::spark(
+            ui,
+            app,
+            &title,
+            &series,
+            colors(ui.ctx()).cpu,
+            crate::chart_view::Unit::Percent,
+            3.0,
+        );
+    }
     ui.add_space(4.0);
 
     let usage = node.usage;
@@ -228,7 +317,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     row(ui, icon::DOWN, "Read", rate(usage.read_bytes_per_s));
     row(ui, icon::UP, "Write", rate(usage.write_bytes_per_s));
-    if usage.gpu_percent >= 0.5 || usage.gpu_memory_bytes > 0 {
+    // On a computer with several cards, name the one that works. Loads on different cards do not add
+    // up.
+    let loads = app
+        .data
+        .index_at(app.cursor_ms)
+        .map(|index| &app.data.source_frames()[index])
+        .filter(|frame| !frame.gpu_loads.is_empty())
+        .map(|frame| mon_model::gpu_loads(&frame.gpu_loads, &node.members));
+    if let Some(loads) = loads {
+        for (index, load) in loads.iter().enumerate() {
+            if *load >= 0.5 {
+                row(
+                    ui,
+                    icon::GPU,
+                    &format!("GPU {index}"),
+                    format!("{load:.0} %"),
+                );
+            }
+        }
+        if usage.gpu_memory_bytes > 0 {
+            row(
+                ui,
+                icon::GPU,
+                "Graphics memory",
+                bytes(usage.gpu_memory_bytes as f64),
+            );
+        }
+    } else if usage.gpu_percent >= 0.5 || usage.gpu_memory_bytes > 0 {
         row(
             ui,
             icon::GPU,
@@ -352,19 +468,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Origin
     let catalog = app.data.source_catalog();
     let mut chain = Vec::new();
-    let mut current = catalog.get(&node.key).and_then(|meta| meta.parent);
-    let mut steps = 0;
-    while let Some(parent) = current {
-        steps += 1;
-        if steps > 16 {
-            break;
+    for starter in catalog
+        .start_chain(&node.key)
+        .take(crate::analysis::MAX_CHAIN)
+    {
+        // The programs between the agent and this one were never seen.
+        if starter.by_session {
+            chain.push("…".to_string());
         }
-        let Some(meta) = catalog.get(&parent) else {
-            break;
-        };
-        chain.push(display_name(&meta.name).to_string());
-        current = meta.parent;
+        let name = catalog.get(&starter.key).map_or("", |meta| &meta.name);
+        chain.push(display_name(name).to_string());
     }
+    // A row that groups sessions has no single session.
+    let session = (node.kind != NodeKind::System
+        && (node.kind != NodeKind::Agent || node.count == 1))
+        .then(|| catalog.agent_session(&node.key).cloned())
+        .flatten();
     let command = catalog.get(&node.key).and_then(|meta| meta.command.clone());
     let directory = catalog
         .get(&node.key)
@@ -381,6 +500,47 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.label(RichText::new(chain.join(" › ")).font(regular(12.5)));
         ui.add_space(4.0);
+    }
+    let work = (node.kind != NodeKind::Agent || node.count == 1)
+        .then(|| crate::agents::work_of(app, node.key))
+        .flatten();
+    if let Some((title, task)) = work {
+        let mut open = false;
+        caption(ui, "Works for", |ui| {
+            if app.page != Page::Agents {
+                open = kit::glyph_button(ui, icon::BOLT, "Show agent").clicked();
+            }
+        });
+        ui.add(egui::Label::new(RichText::new(title).font(semibold(12.5))).wrap());
+        if let Some(task) = task {
+            kit::soft(ui, &task, 12.0);
+        }
+        ui.add_space(4.0);
+        if open {
+            crate::agents::open(app, node.key);
+        }
+    }
+    if let Some(session) = session {
+        let mut copy = false;
+        caption(ui, "Agent session", |ui| {
+            copy = kit::glyph_button(ui, icon::COPY, "Copy").clicked();
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{} · {}", session.agent, session.id))
+                    .font(regular(11.5))
+                    .color(colors(ui.ctx()).ink_soft),
+            )
+            .wrap(),
+        )
+        .on_hover_text(t(
+            "Session ID the agent passes to the programs it starts. It identifies the session in the agent's own history.",
+        ));
+        ui.add_space(4.0);
+        if copy {
+            ui.ctx().copy_text(session.id);
+            app.set_status(t("Copied").to_string(), true);
+        }
     }
     // Treat remote paths as plain text.
     let local = app.shows_local();
@@ -477,6 +637,7 @@ mod tests {
                 session: 1,
                 command: None,
                 directory: Some(directory.to_string()),
+                inherited: Default::default(),
             });
         }
         catalog

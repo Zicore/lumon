@@ -555,6 +555,7 @@ impl Worker {
                     ProcMeta {
                         command: None,
                         directory: None,
+                        inherited: Default::default(),
                         ..meta
                     }
                 }
@@ -846,6 +847,7 @@ impl Worker {
                 ProcMeta {
                     command: None,
                     directory: None,
+                    inherited: Default::default(),
                     ..meta
                 }
             };
@@ -1071,6 +1073,7 @@ mod tests {
                 session: 0,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             })
         };
         assert!(uplink.offer_tick(Frame::default(), Vec::new(), Vec::new(), meta));

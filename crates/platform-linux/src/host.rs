@@ -270,6 +270,16 @@ pub mod system {
             .map_or(0, |seconds| seconds as u64)
     }
 
+    /// Time of the boot in milliseconds since the Unix epoch. Process start times count from there.
+    pub fn boot_ms() -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/uptime").ok()?;
+        let uptime: f64 = text.split_whitespace().next()?.parse().ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        (now.as_millis() as u64).checked_sub((uptime * 1000.0) as u64)
+    }
+
     pub fn cpu_name() -> Option<String> {
         crate::reader::cpu_model(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
     }
@@ -566,6 +576,32 @@ mod tests {
         let table = procinfo::tcp_by_pid(&wanted, &owners);
         assert_eq!(table[&10].listening, vec![8080]);
         assert_eq!(table[&10].established, 1);
+    }
+
+    /// A call of an agent and the program it starts are matched by their times.
+    #[test]
+    fn the_start_of_a_program_is_known_to_the_moment() {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let before = now();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let after = now();
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let ticks = crate::procfs::parse_proc_stat(&stat).unwrap().start_ticks;
+        let started = system::boot_ms().unwrap() + ticks * 10;
+        assert!(
+            (before.saturating_sub(100)..=after + 100).contains(&started),
+            "{before} <= {started} <= {after}"
+        );
     }
 
     #[test]

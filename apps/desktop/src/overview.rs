@@ -9,6 +9,7 @@ use mon_model::{Frame, SystemMetric};
 use mon_runtime::now_ms;
 
 use crate::app::{App, Page};
+use crate::chart_view::{Plot, Unit};
 use crate::charts::{TimeRange, auto_max, draw_axis, draw_series};
 use crate::i18n::{self, t, tf};
 use crate::kit;
@@ -415,6 +416,7 @@ struct Card<'a> {
     badge: Option<(String, bool)>,
     /// Fraction shown in a thin bar below the explanation, such as memory in use.
     bar: Option<f32>,
+    unit: Unit,
     series: &'a dyn Fn(&Frame) -> f32,
     max: f32,
     scale: &'a dyn Fn(f32) -> String,
@@ -455,7 +457,11 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
     let at: Option<SystemMetric> = index.map(|index| frames[index].system.clone());
 
     let cpu = |frame: &Frame| frame.system.cpu_percent;
-    let memory = |frame: &Frame| frame.system.memory_used_percent();
+    let memory = |frame: &Frame| {
+        crate::devices::Metric::Memory
+            .value(frame)
+            .unwrap_or(f32::NAN)
+    };
     let disk_latency = |frame: &Frame| {
         frame
             .system
@@ -508,6 +514,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
             }),
             badge: None,
             bar: None,
+            unit: Unit::Percent,
             series: &cpu,
             max: 100.0,
             scale: &percent_scale,
@@ -546,6 +553,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
             bar: at
                 .as_ref()
                 .map(|system| system.memory_used_percent() / 100.0),
+            unit: Unit::Percent,
             series: &memory,
             max: 100.0,
             scale: &percent_scale,
@@ -582,6 +590,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
                 }
             }),
             bar: None,
+            unit: Unit::Milliseconds,
             series: &disk_latency,
             max: disk_max,
             scale: &ms_scale,
@@ -607,6 +616,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
             }),
             badge: None,
             bar: None,
+            unit: Unit::Rate,
             series: &network,
             max: network_max,
             scale: &rate_scale,
@@ -636,6 +646,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
             .join(" · "),
             badge: None,
             bar: None,
+            unit: Unit::Percent,
             series: &gpu,
             max: 100.0,
             scale: &percent_scale,
@@ -656,6 +667,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
         detail: t("Scheduler delay").to_string(),
         badge: None,
         bar: None,
+        unit: Unit::Milliseconds,
         series: &reaction,
         max: REACTION_MAX_MS,
         scale: &ms_scale,
@@ -672,7 +684,6 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
     // Shorten the tiles in small windows to keep process groups visible.
     let height = ((ui.available_height() - TABLE_ROOM - gap * (rows as f32 - 1.0)) / rows as f32)
         .clamp(MIN_CARD_HEIGHT, MAX_CARD_HEIGHT);
-    let live = !app.is_frozen() && !app.is_reviewing();
     let mut open = None;
     let mut cursor = None;
     for row in cards.chunks(per_row) {
@@ -694,16 +705,7 @@ fn dashboard(app: &mut App, ui: &mut egui::Ui) {
                 } else {
                     response
                 };
-                if let Some(action) = draw_card(
-                    ui,
-                    &response,
-                    rect,
-                    card,
-                    frames,
-                    range,
-                    live,
-                    app.cursor_ms,
-                ) {
+                if let Some(action) = draw_card(app, ui, &response, rect, card, range) {
                     match action {
                         CardAction::Open(page) => open = Some(page),
                         CardAction::Cursor(time) => cursor = Some(time),
@@ -729,22 +731,22 @@ enum CardAction {
 
 fn status_rect(card: Rect) -> Rect {
     Rect::from_center_size(
-        pos2(card.right() - 48.0, card.top() + 21.0),
+        pos2(card.right() - 74.0, card.top() + 21.0),
         vec2(24.0, 24.0),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_card(
+    app: &App,
     ui: &egui::Ui,
     response: &egui::Response,
     rect: Rect,
     card: &Card,
-    frames: &[Frame],
     range: TimeRange,
-    live: bool,
-    cursor_ms: Option<u64>,
 ) -> Option<CardAction> {
+    let frames = app.data.source_frames();
+    let live = !app.is_frozen() && !app.is_reviewing();
+    let cursor_ms = app.cursor_ms;
     let painter = ui.painter_at(rect);
     let header = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 40.0));
     let pointer = response.hover_pos();
@@ -788,7 +790,7 @@ fn draw_card(
         );
         status.left() - 8.0
     } else {
-        rect.right() - 36.0
+        rect.right() - 60.0
     };
     painter
         .with_clip_rect(Rect::from_min_max(
@@ -813,6 +815,16 @@ fn draw_card(
             colors(ui.ctx()).ink_soft
         },
     );
+
+    let bounds = Rect::from_min_max(
+        pos2(rect.left(), rect.top() + 9.0),
+        pos2(rect.right() - 35.0, rect.bottom()),
+    );
+    if kit::expand_button(ui, bounds, t(card.title)) {
+        let mut detail = Plot::frames(frames, range, card.series, card.color, card.unit, card.max);
+        detail.threshold = card.threshold;
+        detail.open(ui, t(card.title), cursor_ms);
+    }
 
     // Separate the value and explanation with a divider, leaving the full width for readings.
     let value_top = rect.top() + 44.0;
@@ -858,6 +870,14 @@ fn draw_card(
                 ),
             );
             painter.rect_filled(filled, 3.0, card.color);
+            if kit::expand_button(ui, track.expand2(vec2(0.0, 6.5)), t("In use")) {
+                crate::chart_view::bars(
+                    ui,
+                    app,
+                    t(card.title),
+                    vec![(t("In use").into(), card.detail.clone(), share, card.color)],
+                );
+            }
         }
     }
 

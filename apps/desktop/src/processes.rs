@@ -801,7 +801,8 @@ fn draw_line(
     let row = match line {
         Line::Section(section) => {
             crate::kit::describe(ui, &response, t(section.kind.title()));
-            draw_section(&painter, rect, section, &response, layout, scale);
+            draw_section(&painter, rect, section, &response, layout);
+            draw_values(app, ui, rect, line, layout, scale);
             if response.clicked() {
                 actions.toggle = Some(section.kind.key().to_string());
             }
@@ -903,7 +904,7 @@ fn draw_line(
         colors(ui.ctx()).ink,
     );
 
-    draw_values(&painter, rect, &row.node.usage, layout, scale, false);
+    draw_values(app, ui, rect, line, layout, scale);
     for (column, offset) in &layout.extra {
         painter.text(
             pos2(rect.right() - offset, rect.center().y),
@@ -959,7 +960,7 @@ fn draw_line(
                 NodeKind::Agent => "Agent",
                 NodeKind::Application => "Application",
                 NodeKind::System => "System",
-                NodeKind::Orphan => "Parent exited",
+                NodeKind::Orphan => "Without agent",
                 NodeKind::Process => "Process",
             })
             .to_string(),
@@ -970,12 +971,28 @@ fn draw_line(
                         &clip,
                         Rect::from_min_max(
                             pos2(right - 120.0, rect.top() + 8.0),
-                            pos2(right - 10.0, rect.bottom() - 8.0),
+                            pos2(right - 26.0, rect.bottom() - 8.0),
                         ),
                         &series,
                         3.0,
                         colors(ui.ctx()).cpu,
                     );
+                    let title = format!("{} · {}", t("CPU history"), row.node.label);
+                    let bounds = Rect::from_min_max(
+                        pos2(right - 120.0, rect.center().y - 9.0),
+                        pos2(right - 5.0, rect.center().y + 9.0),
+                    );
+                    if crate::kit::expand_button(ui, bounds, &title) {
+                        crate::chart_view::spark(
+                            ui,
+                            app,
+                            &title,
+                            &series,
+                            colors(ui.ctx()).cpu,
+                            crate::chart_view::Unit::Percent,
+                            3.0,
+                        );
+                    }
                 }
                 continue;
             }
@@ -1018,7 +1035,7 @@ fn draw_line(
     });
 }
 
-/// Symbol before the name for agents and orphaned processes.
+/// Symbol before the name for agents and what they left running.
 pub fn kind_mark(kind: NodeKind, context: &egui::Context) -> Option<(&'static str, egui::Color32)> {
     match kind {
         NodeKind::Agent => Some((icon::BOLT, colors(context).accent)),
@@ -1034,7 +1051,7 @@ pub fn kind_hint(kind: NodeKind) -> Option<&'static str> {
             "AI agent: a coding assistant such as Claude Code, Codex or OpenCode, recognized by its program name or command line. The programs it starts are grouped under its session.",
         ),
         NodeKind::Orphan => Some(
-            "Parent exited: the program that started this process has ended. Such leftovers often come from closed or crashed programs.",
+            "Without agent: an agent session started these programs, but the agent has ended or could not be found. The programs are still running.",
         ),
         _ => None,
     }
@@ -1075,14 +1092,12 @@ pub fn memory_of(usage: &ProcUsage) -> u64 {
 }
 
 /// Right-aligned row values with a thin bar below each.
-fn draw_values(
-    painter: &egui::Painter,
-    rect: Rect,
-    usage: &ProcUsage,
-    layout: &Layout,
-    scale: &Scale,
-    strong: bool,
-) {
+fn draw_values(app: &App, ui: &egui::Ui, rect: Rect, line: &Line, layout: &Layout, scale: &Scale) {
+    let (usage, name, strong) = match line {
+        Line::Section(section) => (&section.usage, t(section.kind.title()), true),
+        Line::Row(row) => (&row.node.usage, row.node.label.as_str(), false),
+    };
+    let painter = ui.painter_at(rect);
     let right = rect.right();
     let ram_share = if scale.ram > 0 {
         memory_of(usage) as f32 / scale.ram as f32
@@ -1126,7 +1141,7 @@ fn draw_values(
         painter.text(
             pos2(x, rect.center().y - 3.0),
             Align2::RIGHT_CENTER,
-            text,
+            &text,
             if strong {
                 semibold(13.0)
             } else {
@@ -1153,6 +1168,26 @@ fn draw_values(
             );
             painter.rect_filled(filled, 1.0, color);
         }
+        let bounds = Rect::from_min_max(
+            pos2(x - column.width() + 4.0, rect.top()),
+            pos2(x, rect.bottom()),
+        );
+        let label = t(column.title());
+        if crate::kit::compact_expand_button(
+            ui,
+            bounds,
+            pos2(bounds.left() + 9.0, bounds.center().y),
+            &format!("{name} · {label}"),
+        ) {
+            let percent = crate::chart_view::Unit::Percent;
+            let value = match column {
+                Column::Cpu => percent.format(usage.cpu_percent),
+                Column::Gpu => percent.format(usage.gpu_percent),
+                Column::Memory => format!("{text} / {}", bytes(scale.ram as f64)),
+                _ => format!("{text} / {}", rate(scale.io)),
+            };
+            crate::chart_view::bars(ui, app, name, vec![(label.into(), value, share, color)]);
+        }
     }
 }
 
@@ -1167,9 +1202,9 @@ enum SectionKind {
 impl SectionKind {
     fn of(kind: NodeKind) -> Self {
         match kind {
-            NodeKind::Agent => Self::Agents,
+            NodeKind::Agent | NodeKind::Orphan => Self::Agents,
             NodeKind::System => Self::System,
-            NodeKind::Application | NodeKind::Orphan | NodeKind::Process => Self::Apps,
+            NodeKind::Application | NodeKind::Process => Self::Apps,
         }
     }
 
@@ -1250,7 +1285,6 @@ fn draw_section(
     section: &Section,
     response: &egui::Response,
     layout: &Layout,
-    scale: &Scale,
 ) {
     painter.rect_filled(
         rect,
@@ -1292,7 +1326,6 @@ fn draw_section(
         regular(12.0),
         colors(painter.ctx()).ink_soft,
     );
-    draw_values(painter, rect, &section.usage, layout, scale, true);
 }
 
 /// Round the read/write scale to 1, 2 or 5 times a power of ten in MiB, with a 1 MiB minimum.

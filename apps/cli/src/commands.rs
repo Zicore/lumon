@@ -263,7 +263,7 @@ fn print_node(node: &Node, depth: usize, all: bool, output: &mut String) {
     };
     let marker = match node.kind {
         NodeKind::Agent => "[Agent] ",
-        NodeKind::Orphan => "[Orphan] ",
+        NodeKind::Orphan => "[Without agent] ",
         _ => "",
     };
     let name = format!("{}{marker}{}{count}", "  ".repeat(depth), node.label);
@@ -426,7 +426,7 @@ pub fn doctor() -> Result<(), String> {
             "CPU/board sensors"
         );
     }
-    match GpuProcessReader::new() {
+    match GpuProcessReader::new(adapters.keys()) {
         Some(mut reader) => {
             let begin = Instant::now();
             std::thread::sleep(Duration::from_millis(300));

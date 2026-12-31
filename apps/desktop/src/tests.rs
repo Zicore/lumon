@@ -16,9 +16,10 @@ use crate::app::{App, Page};
 use crate::data::Review;
 use crate::{history, overview, processes, resources, storage};
 
-const PAGES: [Page; 13] = [
+const PAGES: [Page; 14] = [
     Page::Computers,
     Page::Overview,
+    Page::Agents,
     Page::Processes,
     Page::Analysis,
     Page::Cpu,
@@ -49,6 +50,7 @@ fn fill_catalog(catalog: &mut Catalog) {
             session,
             command: Some(format!("{name} --flag")),
             directory: None,
+            inherited: Default::default(),
         });
     };
     add(1, None, "explorer.exe", 1);
@@ -151,6 +153,7 @@ fn stressed_frame(time_ms: u64) -> Frame {
             count: 400,
             cpu_percent: 8.0,
         }],
+        gpu_loads: Vec::new(),
     }
 }
 
@@ -174,6 +177,7 @@ fn run_page_in_theme(app: &mut App, page: Page, appearance: crate::theme::Appear
             match page {
                 Page::Computers => crate::computers::show(app, ui),
                 Page::Overview => overview::show(app, ui),
+                Page::Agents => crate::agents::show(app, ui),
                 Page::Processes => processes::show(app, ui),
                 Page::Analysis => crate::analysis::show(app, ui),
                 Page::Cpu => resources::cpu(app, ui),
@@ -346,11 +350,12 @@ fn deep_process_trees_and_filters_render() {
 }
 
 /// Inject mouse and keyboard events into the headless UI.
-struct Driver {
+pub(crate) struct Driver {
     context: egui::Context,
     time: f64,
     /// Include the left navigation rail as in the actual window.
     rail: bool,
+    topbar: bool,
 }
 
 impl Driver {
@@ -361,10 +366,11 @@ impl Driver {
             context,
             time: 0.0,
             rail: false,
+            topbar: false,
         }
     }
 
-    fn with_rail() -> Self {
+    pub(crate) fn with_rail() -> Self {
         Self {
             rail: true,
             ..Self::new()
@@ -385,6 +391,11 @@ impl Driver {
             app.data.prepare_cursor(app.cursor_ms);
             app.data.prepare_sparks(app.cursor_ms);
             app.keyboard(&context);
+            if self.topbar {
+                egui::Panel::top("system_summary")
+                    .exact_size(crate::topbar::HEIGHT)
+                    .show(ui, |ui| crate::topbar::show(app, ui));
+            }
             if self.rail {
                 egui::Panel::left("rail")
                     .exact_size(186.0)
@@ -394,6 +405,7 @@ impl Driver {
             match current {
                 Page::Computers => crate::computers::show(app, ui),
                 Page::Overview => overview::show(app, ui),
+                Page::Agents => crate::agents::show(app, ui),
                 Page::Processes => processes::show(app, ui),
                 Page::Analysis => crate::analysis::show(app, ui),
                 Page::Cpu => resources::cpu(app, ui),
@@ -409,13 +421,22 @@ impl Driver {
             }
             crate::details::show(app, ui);
             crate::palette::show(app, &context);
+            crate::chart_view::show(&context, app);
         });
         output.textures_delta.clear();
         output
     }
 
+    pub(crate) fn texts(&mut self, app: &mut App, page: Page) -> String {
+        let mut text = String::new();
+        for shape in self.frame(app, page, vec![]).shapes {
+            collect_texts(&shape.shape, &mut text);
+        }
+        text
+    }
+
     /// Center of the element with this screen reader name.
-    fn find(&mut self, app: &mut App, page: Page, label: &str) -> Option<egui::Pos2> {
+    pub(crate) fn find(&mut self, app: &mut App, page: Page, label: &str) -> Option<egui::Pos2> {
         self.context.enable_accesskit();
         self.frame(app, page, Vec::new());
         let update = self
@@ -434,7 +455,7 @@ impl Driver {
         ))
     }
 
-    fn click(&mut self, app: &mut App, page: Page, x: f32, y: f32) {
+    pub(crate) fn click(&mut self, app: &mut App, page: Page, x: f32, y: f32) {
         let position = pos2(x, y);
         // Render an idle frame for layout before moving, pressing and releasing.
         self.frame(app, page, Vec::new());
@@ -766,7 +787,7 @@ fn page_texts_at(app: &mut App, show: fn(&mut App, &mut egui::Ui), height: f32) 
 }
 
 /// Like `page_texts` with a specified window size.
-fn page_texts_sized(
+pub(crate) fn page_texts_sized(
     app: &mut App,
     show: fn(&mut App, &mut egui::Ui),
     width: f32,
@@ -1073,8 +1094,8 @@ fn history_lanes_average_long_periods_and_follow_the_chosen_resource() {
     };
     let catalog = &app.data.catalog;
     // With 300 seconds across 30 columns, color each cell by its ten-second average.
-    let few = build_lanes(frames, catalog, range, 30, LaneMetric::Cpu);
-    let many = build_lanes(frames, catalog, range, 300, LaneMetric::Cpu);
+    let few = build_lanes(frames, catalog, range, 30, LaneMetric::Cpu).lanes;
+    let many = build_lanes(frames, catalog, range, 300, LaneMetric::Cpu).lanes;
     let peak = |lanes: &[crate::history::Lane]| {
         lanes
             .iter()
@@ -1083,7 +1104,7 @@ fn history_lanes_average_long_periods_and_follow_the_chosen_resource() {
     };
     assert!((peak(&few) - peak(&many)).abs() < peak(&many) * 0.2);
 
-    let memory = build_lanes(frames, catalog, range, 30, LaneMetric::Memory);
+    let memory = build_lanes(frames, catalog, range, 30, LaneMetric::Memory).lanes;
     assert!(peak(&memory) > 1024.0 * 1024.0, "Speicher in Bytes");
     assert_eq!(memory[0].owner.label, "firefox");
 }
@@ -1224,6 +1245,7 @@ fn loaded_recording_arrives_once_and_merges_without_duplicates() {
             session: 1,
             command: None,
             directory: None,
+            inherited: Default::default(),
         }];
         // The short diagnostic history includes the end of the recording.
         state.history = (90..100).map(frame).collect();
@@ -1261,6 +1283,7 @@ fn catalog_forgets_processes_that_left_the_history() {
         session: 1,
         command: None,
         directory: None,
+        inherited: Default::default(),
     });
     shared.write().expect("Sperre").backlog_ready = true;
     assert!(data.sync(&shared));
@@ -1372,6 +1395,40 @@ fn details_of_an_agent_show_its_working_directory() {
     }
 }
 
+/// What an agent left running stands among the agents and names its session.
+#[test]
+fn programs_without_their_agent_show_the_session_that_started_them() {
+    let id = "11111111-2222-4333-8444-555555555555";
+    let mut app = loaded_app();
+    app.data.catalog.insert(ProcMeta {
+        key: key(70),
+        parent: None,
+        parent_pid: 9_999,
+        name: "node.exe".to_string(),
+        session: 1,
+        command: None,
+        directory: None,
+        inherited: mon_model::Inherited {
+            sessions: vec![mon_model::AgentSession {
+                agent: "claude".to_string(),
+                id: id.to_string(),
+            }],
+            partial: false,
+        },
+    });
+    app.data.tree = build_tree(&[key(70)], &app.data.catalog, &HashMap::new());
+    let texts = page_texts(&mut app, processes::show);
+    for expected in ["Agents", "claude · 11111111"] {
+        assert!(texts.contains(expected), "{expected} fehlt in {texts}");
+    }
+    assert!(!texts.lines().any(|line| line == "Apps"), "{texts}");
+    app.selection = Some(app.data.pick(&app.data.tree[0]));
+    let texts = page_texts(&mut app, crate::details::show);
+    for expected in ["The agent that started this has ended", "Agent session", id] {
+        assert!(texts.contains(expected), "{expected} fehlt in {texts}");
+    }
+}
+
 #[test]
 fn process_views_show_the_tree_and_single_processes() {
     use crate::data::ProcessView;
@@ -1460,6 +1517,7 @@ fn app_with_many_programs() -> App {
             session: 1,
             command: None,
             directory: None,
+            inherited: Default::default(),
         });
         usage.insert(
             key(pid),
@@ -1963,6 +2021,7 @@ fn with_process(app: &mut App, pid: u32) -> ProcKey {
         session: 1,
         command: None,
         directory: None,
+        inherited: Default::default(),
     });
     key
 }
@@ -2242,6 +2301,7 @@ fn a_computer_reported_by_an_extension_becomes_a_source_with_its_own_data() {
             session: 0,
             command: None,
             directory: None,
+            inherited: Default::default(),
         }],
         frames: vec![mon_model::Frame {
             time_ms: mon_runtime::now_ms(),
@@ -2322,6 +2382,7 @@ fn update_named(name: &str, key: ProcKey) -> mon_ipc::wire::Update {
             session: 0,
             command: None,
             directory: None,
+            inherited: Default::default(),
         }],
         frames: vec![mon_model::Frame {
             time_ms: mon_runtime::now_ms(),
@@ -2846,4 +2907,266 @@ fn analysis_is_offered_only_for_live_data_of_this_computer() {
         .expect("Knopf, gesperrt");
     driver.click(&mut app, Page::Analysis, analyze.x, analyze.y);
     assert!(matches!(app.load_analysis, crate::analysis::State::Idle));
+}
+
+fn enlarge(driver: &mut Driver, app: &mut App, page: Page, label: &str) {
+    let point = driver
+        .find(app, page, &format!("Enlarge chart · {label}"))
+        .unwrap_or_else(|| panic!("Missing chart button for {label}"));
+    driver.click(app, page, point.x, point.y);
+    driver.frame(app, page, vec![]);
+    assert!(
+        crate::chart_view::is_open(&driver.context),
+        "Did not open {label}"
+    );
+    assert_eq!(app.page, page);
+}
+
+#[test]
+fn enlarged_chart_keeps_recorded_samples_and_its_own_cursor() {
+    let mut app = loaded_app();
+    app.demo = true;
+    let mut driver = Driver::new();
+    let mut peak = stressed_frame(6_000);
+    peak.system.cpu_percent = 99.75;
+    app.data.review = Some(Review {
+        frames: vec![stressed_frame(5_000), peak, stressed_frame(7_000)],
+        catalog: Catalog::default(),
+        start_ms: 5_000,
+        note: None,
+    });
+    app.cursor_ms = Some(5_000);
+    let page = Page::Overview;
+    enlarge(&mut driver, &mut app, page, "CPU");
+    app.data.review.as_mut().unwrap().frames[1]
+        .system
+        .cpu_percent = 0.0;
+    driver.key(&mut app, page, egui::Key::ArrowRight);
+    let output = driver.frame(&mut app, page, vec![]);
+    let mut text = String::new();
+    for shape in output.shapes {
+        collect_texts(&shape.shape, &mut text);
+    }
+    assert!(text.contains("Snapshot"));
+    assert!(text.matches("99.75 %").count() >= 2, "{text}");
+    driver.click(&mut app, page, 901.0, 450.0);
+    let peak_button = format!("Peak  99.75 %  ·  {}", crate::theme::clock(6_000));
+    let pos = driver
+        .find(&mut app, page, &peak_button)
+        .expect("Peak button");
+    driver.click(&mut app, page, pos.x, pos.y);
+    let mut selected = String::new();
+    for shape in driver.frame(&mut app, page, vec![]).shapes {
+        collect_texts(&shape.shape, &mut selected);
+    }
+    assert_eq!(selected.matches("99.75 %").count(), 2);
+    driver.key(&mut app, page, egui::Key::Space);
+    driver.key(&mut app, page, egui::Key::Escape);
+    assert!(!crate::chart_view::is_open(&driver.context));
+    assert!(app.is_reviewing());
+    assert_eq!(app.cursor_ms, Some(5_000));
+}
+
+#[test]
+fn enlarged_chart_opens_from_custom_views_without_changing_the_page() {
+    let mut app = loaded_app();
+    app.demo = true;
+    app.incidents.use_demo(&app.data);
+    app.memory_map = true;
+    app.load_analysis = analysis_result(&[(10, "firefox", 34.0)]);
+    app.storage.use_demo();
+    let mut driver = Driver::new();
+    for (page, label) in [
+        (Page::Analysis, "Where the processor time went"),
+        (Page::Storage, "C:"),
+        (Page::Network, "Upload"),
+        (Page::Cpu, "CPU 01"),
+        (Page::Gpu, "Temperature"),
+        (Page::Memory, "Physical memory"),
+        (Page::History, "Timeline of the last 24 hours"),
+        (Page::History, "By application · CPU"),
+        (Page::History, "Response time"),
+        (Page::Memory, "Memory by process group"),
+        (Page::Processes, "CPU history · firefox"),
+        (Page::Processes, "firefox · CPU"),
+    ] {
+        enlarge(&mut driver, &mut app, page, label);
+        let close = driver.find(&mut app, page, "Close (Esc)").unwrap();
+        driver.click(&mut app, page, close.x, close.y);
+        assert!(!crate::chart_view::is_open(&driver.context), "{label}");
+        assert!(app.selection.is_none());
+        assert!(app.cursor_ms.is_none());
+        assert!(app.incidents.window.is_none());
+    }
+}
+
+#[test]
+fn enlarged_chart_dismisses_empty_data_and_retains_incident_context() {
+    let mut app = App::for_test();
+    app.demo = true;
+    let mut driver = Driver::new();
+    enlarge(&mut driver, &mut app, Page::Network, "Download");
+    let mut text = String::new();
+    for shape in driver.frame(&mut app, Page::Network, vec![]).shapes {
+        collect_texts(&shape.shape, &mut text);
+    }
+    assert!(text.contains("No data in this period"));
+    driver.click(&mut app, Page::Network, 5.0, 430.0);
+    assert!(!crate::chart_view::is_open(&driver.context));
+
+    let mut app = loaded_app();
+    app.demo = true;
+    app.incidents.use_demo(&app.data);
+    let incident = app.incidents.list.last().unwrap().clone();
+    history::open_incident(&mut app, &incident);
+    enlarge(&mut driver, &mut app, Page::History, "Disk latency");
+    driver.key(&mut app, Page::History, egui::Key::Escape);
+    assert!(!crate::chart_view::is_open(&driver.context));
+    assert!(app.incidents.open.is_some());
+    assert_eq!(app.cursor_ms, Some(incident.end_ms));
+}
+
+#[test]
+fn enlarged_chart_on_a_computer_card_uses_that_machine_without_switching() {
+    let mut app = loaded_app();
+    app.demo = true;
+    let (info, mut data) = crate::source::demo_remote();
+    let name = info.name.clone();
+    data.frames.last_mut().unwrap().system.cpu_percent = 43.25;
+    app.add_source(info, data);
+    app.cursor_ms = Some(1_250_000);
+    let mut driver = Driver::new();
+    enlarge(&mut driver, &mut app, Page::Computers, &name);
+    let mut text = String::new();
+    for shape in driver.frame(&mut app, Page::Computers, vec![]).shapes {
+        collect_texts(&shape.shape, &mut text);
+    }
+    assert!(text.contains(&format!("Snapshot  ·  {name}")));
+    assert!(text.contains("43.25 %"));
+    driver.key(&mut app, Page::Computers, egui::Key::Escape);
+    assert!(app.shows_local());
+    assert_eq!(app.cursor_ms, Some(1_250_000));
+}
+
+#[test]
+fn enlarged_daily_chart_distinguishes_minute_averages_from_the_peak_delay() {
+    let mut app = loaded_app();
+    app.demo = true;
+    app.incidents.use_demo(&app.data);
+    let time = mon_runtime::now_ms() / 60_000 * 60_000;
+    app.incidents.overview = vec![history::Bucket {
+        time_ms: time,
+        cpu: 12.5,
+        memory: Some(54.0),
+        response_ms: Some(113.0),
+    }];
+    let mut driver = Driver::new();
+    enlarge(
+        &mut driver,
+        &mut app,
+        Page::History,
+        "Timeline of the last 24 hours",
+    );
+    let mut text = String::new();
+    for shape in driver.frame(&mut app, Page::History, vec![]).shapes {
+        collect_texts(&shape.shape, &mut text);
+    }
+    for label in [
+        "CPU (1 min average) 12.50 %",
+        "RAM (1 min average) 54.00 %",
+        "Response time (1 min maximum)  113.00 ms",
+    ] {
+        assert!(text.contains(label), "{label} missing from {text}");
+    }
+}
+
+#[test]
+fn enlarged_drive_charts_keep_the_selection_across_missing_samples() {
+    use crate::chart_view::Unit;
+    let mut app = loaded_app();
+    app.demo = true;
+    // C stays busy throughout. D is missing at the cursor and resumes one second later.
+    let mut frames: Vec<_> = (0..=60)
+        .map(|s| stressed_frame(1_000_000 + s * 1000))
+        .collect();
+    for (i, frame) in frames.iter_mut().enumerate() {
+        if !(25..=32).contains(&i) {
+            frame.system.disks.push(DiskMetric {
+                label: "D".into(),
+                read_per_s: 2_097_152.0,
+                write_per_s: 1_048_576.0,
+                latency_ms: 7.25,
+                ..DiskMetric::default()
+            });
+        }
+    }
+    app.data.review = Some(Review {
+        frames,
+        catalog: Catalog::default(),
+        start_ms: 1_000_000,
+        note: None,
+    });
+    app.drive = Some("D".into());
+    app.cursor_ms = Some(1_032_000);
+    let mut driver = Driver::new();
+    for (label, expected) in [
+        ("Throughput", Unit::Rate.format(3_145_728.0)),
+        ("Latency", "7.25 ms".into()),
+    ] {
+        enlarge(&mut driver, &mut app, Page::Disks, label);
+        let text = driver.texts(&mut app, Page::Disks);
+        assert!(text.contains(&format!("{label} · Drive D:")), "{text}");
+        assert!(text.contains(&format!("Peak  {expected}  ·")), "{text}");
+        let time = crate::theme::clock(1_032_000);
+        assert!(text.contains(&format!("{time}\n –\n")), "{text}");
+        driver.key(&mut app, Page::Disks, egui::Key::ArrowRight);
+        let resumed = driver.texts(&mut app, Page::Disks);
+        let next = crate::theme::clock(1_033_000);
+        assert!(
+            resumed.contains(&format!("{next}\n {expected}\n")),
+            "{resumed}"
+        );
+        driver.key(&mut app, Page::Disks, egui::Key::Escape);
+        assert_eq!(app.drive.as_deref(), Some("D"));
+        assert_eq!(app.cursor_ms, Some(1_032_000));
+    }
+}
+
+#[test]
+fn enlarged_bar_charts_keep_the_time_of_the_displayed_recorded_frame() {
+    let mut app = loaded_app();
+    app.demo = true;
+    let mut catalog = Catalog::default();
+    fill_catalog(&mut catalog);
+    let sample = 90_000_000;
+    app.data.review = Some(Review {
+        frames: vec![
+            stressed_frame(5_000),
+            stressed_frame(sample),
+            stressed_frame(sample + 3_000),
+        ],
+        catalog,
+        start_ms: 5_000,
+        note: Some("Test recording".into()),
+    });
+    let mut driver = Driver::new();
+    driver.topbar = true;
+    for (label, value) in [("CPU", "98.00 %"), ("firefox · CPU", "60.00 %")] {
+        app.cursor_ms = Some(sample + 1_500);
+        enlarge(&mut driver, &mut app, Page::Processes, label);
+        app.cursor_ms = Some(sample + 3_000);
+        let text = driver.texts(&mut app, Page::Processes);
+        assert!(text.contains(value), "{label}: {text}");
+        let source = text
+            .lines()
+            .find(|line| line.starts_with("Snapshot"))
+            .unwrap();
+        let day = crate::theme::day_label(sample, mon_runtime::now_ms());
+        let time = crate::theme::clock(sample);
+        assert!(
+            source.contains(&format!("Recording  ·  {day} {time}  ·  Test recording")),
+            "{label}: {source}"
+        );
+        driver.key(&mut app, Page::Processes, egui::Key::Escape);
+    }
 }

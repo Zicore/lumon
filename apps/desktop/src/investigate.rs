@@ -8,6 +8,7 @@ use mon_model::Frame;
 use mon_runtime::now_ms;
 
 use crate::app::App;
+use crate::chart_view::Unit;
 use crate::charts::{Track, auto_max, track_stack};
 use crate::i18n::{self, t, tf};
 use crate::kit;
@@ -218,6 +219,7 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
     let value = |text: Option<String>| text.unwrap_or_else(|| "–".to_string());
     let mut tracks = vec![
         Track {
+            unit: Unit::Percent,
             title: t("CPU"),
             value_text: value(
                 current
@@ -231,6 +233,7 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
             threshold: None,
         },
         Track {
+            unit: Unit::Percent,
             title: t("Memory"),
             value_text: value(
                 current
@@ -244,6 +247,7 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
             threshold: None,
         },
         Track {
+            unit: Unit::Milliseconds,
             title: t("Disk latency"),
             value_text: value(current.as_ref().map(|system| {
                 format!(
@@ -261,6 +265,7 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
             threshold: Some(DISK_SLOW_MS),
         },
         Track {
+            unit: Unit::Milliseconds,
             title: t("Response time"),
             value_text: value(
                 current
@@ -274,6 +279,7 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
             threshold: Some(RESPONSE_LATE_MS),
         },
         Track {
+            unit: Unit::PerSecond,
             title: t("Process starts"),
             value_text: value(
                 current
@@ -289,6 +295,7 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
     ];
     if frames.iter().any(|frame| !frame.system.gpus.is_empty()) {
         tracks.push(Track {
+            unit: Unit::Percent,
             title: t("GPU"),
             value_text: value(
                 current
@@ -314,6 +321,11 @@ fn timeline(app: &mut App, ui: &mut egui::Ui, incident: &Incident) {
         live,
         LABEL_WIDTH,
         TRACK_HEIGHT,
+        Some((
+            incident.start_ms,
+            incident.end_ms,
+            incident_mark(incident, ui.ctx()).1,
+        )),
     );
     if let Some(plot) = input.plot {
         let (_, color) = incident_mark(incident, ui.ctx());

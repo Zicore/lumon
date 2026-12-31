@@ -2,13 +2,13 @@
 //! the samples can explain and shows process origins from the active capture. Sampling stops after
 //! a few seconds and leaves the regular capture unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, pos2, vec2};
+use eframe::egui::{self, RichText};
 use mon_collect::catalog::{Catalog, Platform};
 use mon_collect::tree::{Node, NodeKind, agent_project, owner_of};
 use mon_diagnose::Kind;
@@ -17,7 +17,7 @@ use mon_model::{Frame, ProcKey};
 
 use crate::app::{App, Page};
 use crate::i18n::{decimal, t, tf};
-use crate::kit::{self, Stat};
+use crate::kit::{self, Share, Stat, card, faint, soft};
 use crate::platform::cpu_detail;
 use crate::theme::{clock, colors, icon, icons, regular, semibold};
 
@@ -450,17 +450,19 @@ pub struct Starter {
     pub key: ProcKey,
     pub name: String,
     pub command: Option<String>,
+    /// Found through the agent session. The programs in between are unknown.
+    pub by_session: bool,
 }
 
 /// Process ancestry from the active capture, matched by PID and start time. Never infer missing
-/// links from a name or PID alone.
+/// links from a name or PID alone. The chain is the one the process details show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Origin {
     pub command: Option<String>,
     pub directory: Option<String>,
     /// Ancestors, immediate parent first.
     pub chain: Vec<Starter>,
-    /// PID of the first parent missing from the catalog.
+    /// PID of the parent missing from the catalog at the end of the chain.
     pub unknown_parent: Option<u32>,
     /// Process list row containing this process.
     pub belongs_to: Option<String>,
@@ -468,34 +470,33 @@ pub struct Origin {
     pub started_ms: Option<u64>,
 }
 
-/// Limit the depth of the ancestor chain to guard against cycles.
-const MAX_CHAIN: usize = 16;
+/// Limit the depth of the ancestor chain. External sources can report very long ones.
+pub(crate) const MAX_CHAIN: usize = 16;
 /// Number of ancestors to show individually. Count the rest.
 const SHOWN_STARTERS: usize = 6;
 
 pub fn origin_of(key: ProcKey, catalog: &Catalog) -> Option<Origin> {
     let meta = catalog.get(&key)?;
-    let mut chain = Vec::new();
-    let mut unknown_parent = None;
-    let mut current = meta;
-    while chain.len() < MAX_CHAIN {
-        let Some(parent) = current.parent.and_then(|parent| catalog.get(&parent)) else {
-            // Keep an unknown parent's PID for reference only.
-            if current.parent_pid != 0 {
-                unknown_parent = Some(current.parent_pid);
-            }
-            break;
-        };
-        if parent.key == key || chain.iter().any(|known: &Starter| known.key == parent.key) {
-            break;
-        }
-        chain.push(Starter {
-            key: parent.key,
-            name: parent.name.clone(),
-            command: parent.command.clone(),
-        });
-        current = parent;
-    }
+    let chain: Vec<Starter> = catalog
+        .start_chain(&key)
+        .take(MAX_CHAIN)
+        .filter_map(|starter| {
+            let meta = catalog.get(&starter.key)?;
+            Some(Starter {
+                key: starter.key,
+                name: meta.name.clone(),
+                command: meta.command.clone(),
+                by_session: starter.by_session,
+            })
+        })
+        .collect();
+    // Keep an unknown parent's PID for reference only.
+    let unknown_parent = chain
+        .last()
+        .map_or(Some(meta), |top| catalog.get(&top.key))
+        .filter(|top| top.parent.is_none_or(|parent| !catalog.contains(&parent)))
+        .map(|top| top.parent_pid)
+        .filter(|pid| *pid != 0);
     let belongs_to = owner_of(key, catalog).map(|owner| match owner.kind {
         NodeKind::Agent => {
             agent_project(owner.key, catalog).map_or(owner.label, |(_, label)| label)
@@ -554,6 +555,8 @@ pub fn process_node(nodes: &[Node], key: ProcKey) -> Option<&Node> {
 pub struct Finished {
     pub report: Report,
     origins: HashMap<ProcKey, Origin>,
+    /// Data generation the origins were read from.
+    read: Option<u64>,
     /// Selected thread table row.
     pub selected: usize,
 }
@@ -563,6 +566,7 @@ impl Finished {
         Self {
             report,
             origins: HashMap::new(),
+            read: None,
             selected: 0,
         }
     }
@@ -571,23 +575,24 @@ impl Finished {
         self.origins.get(key)
     }
 
-    /// Processes still missing origin data. A new process may enter the catalog one tick later.
+    /// Reads the origins from new data. A process may enter the catalog one tick late, and its
+    /// agent can be found later still. Processes no longer in the catalog keep what was known.
     /// Matching both PID and start time makes retries safe.
-    pub fn missing(&self) -> Vec<ProcKey> {
-        let mut keys: Vec<ProcKey> = self
+    pub fn read_origins(&mut self, catalog: &Catalog, generation: u64) {
+        if self.read.replace(generation) == Some(generation) {
+            return;
+        }
+        let keys: HashSet<ProcKey> = self
             .report
             .threads
             .iter()
             .map(|thread| thread.process)
-            .filter(|key| !self.origins.contains_key(key))
             .collect();
-        keys.sort_unstable_by_key(|key| (key.pid, key.start_time));
-        keys.dedup();
-        keys
-    }
-
-    pub fn add_origins(&mut self, origins: Vec<(ProcKey, Origin)>) {
-        self.origins.extend(origins);
+        for key in keys {
+            if let Some(origin) = origin_of(key, catalog) {
+                self.origins.insert(key, origin);
+            }
+        }
     }
 }
 
@@ -696,21 +701,13 @@ pub fn unavailable(app: &App) -> Option<&'static str> {
 /// tick, even when this page is hidden.
 pub fn update(app: &mut App) -> bool {
     let ended = app.load_analysis.poll();
-    let missing = match &app.load_analysis {
-        State::Done(finished) => finished.missing(),
-        _ => return ended,
-    };
-    if !missing.is_empty() {
+    let mut state = std::mem::take(&mut app.load_analysis);
+    if let State::Done(finished) = &mut state {
         // Use the local catalog even while displaying another machine.
-        let catalog = &app.local_data().catalog;
-        let found: Vec<(ProcKey, Origin)> = missing
-            .into_iter()
-            .filter_map(|key| origin_of(key, catalog).map(|origin| (key, origin)))
-            .collect();
-        if let State::Done(finished) = &mut app.load_analysis {
-            finished.add_origins(found);
-        }
+        let data = app.local_data();
+        finished.read_origins(&data.catalog, data.generation);
     }
+    app.load_analysis = state;
     ended
 }
 
@@ -797,6 +794,8 @@ enum Action {
     Cancel,
     Select(usize),
     Details(ProcKey),
+    /// Show the agent this process works for.
+    Agent(ProcKey),
     Copied,
 }
 
@@ -813,6 +812,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     update(app);
     let blocked = unavailable(app);
     let mut action = None;
+    let selected = match &app.load_analysis {
+        State::Done(finished) => finished
+            .report
+            .threads
+            .get(finished.selected)
+            .map(|thread| thread.process),
+        _ => None,
+    };
+    let work = selected
+        .filter(|_| app.shows_local())
+        .and_then(|key| crate::agents::work_of(app, key));
     header(app, ui, blocked, &mut action);
     ui.add_space(10.0);
     egui::ScrollArea::vertical()
@@ -840,7 +850,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             State::Done(finished) => {
                 let local = app.local_data();
                 let storm = storm_during(&finished.report, &local.frames, &local.catalog);
-                result(ui, finished, storm.as_ref(), &local.tree, &mut action);
+                result(
+                    ui,
+                    finished,
+                    storm.as_ref(),
+                    &local.tree,
+                    work.as_ref(),
+                    &mut action,
+                );
             }
         });
     match action {
@@ -861,6 +878,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.select(node);
             }
         }
+        Some(Action::Agent(key)) => crate::agents::open(app, key),
         Some(Action::Copied) => app.set_status(t("Copied").to_string(), true),
         None => {}
     }
@@ -988,40 +1006,6 @@ fn header(app: &App, ui: &mut egui::Ui, blocked: Option<&str>, action: &mut Opti
     });
 }
 
-/// Match the header card on the performance pages.
-fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(colors(ui.ctx()).raised)
-        .corner_radius(10)
-        .inner_margin(16.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add(ui);
-        });
-}
-
-fn soft(ui: &mut egui::Ui, text: &str, size: f32) {
-    ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .font(regular(size))
-                .color(colors(ui.ctx()).ink_soft),
-        )
-        .wrap(),
-    );
-}
-
-fn faint(ui: &mut egui::Ui, text: &str) {
-    ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .font(regular(11.5))
-                .color(colors(ui.ctx()).ink_faint),
-        )
-        .wrap(),
-    );
-}
-
 /// Explain the measurement and results and offer a start button before the first run.
 fn intro(ui: &mut egui::Ui, blocked: Option<&str>, action: &mut Option<Action>) {
     card(ui, |ui| {
@@ -1143,48 +1127,21 @@ fn balance_text(balance: &Balance, storm: Option<&Storm>) -> String {
 }
 
 /// Draws a single CPU time breakdown bar with a legend.
-fn balance_bar(ui: &mut egui::Ui, balance: &Balance) {
+fn balance_bar(ui: &mut egui::Ui, balance: &Balance, finished_ms: u64) {
     let palette = colors(ui.ctx());
-    let idle = (100.0 - balance.busy).max(0.0);
     let parts = [
-        (balance.threads, palette.cpu, "Threads"),
-        (balance.drivers, palette.memory, "Drivers"),
-        (balance.unattributed, palette.warning, "Not attributed"),
-        (idle, palette.line, "Idle"),
-    ];
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(3), palette.line);
-    let total: f32 = parts
-        .iter()
-        .map(|(value, _, _)| value.max(0.0))
-        .sum::<f32>()
-        .max(1.0);
-    let mut left = rect.left();
-    for (value, color, _) in parts {
-        let width = rect.width() * value.max(0.0) / total;
-        if width > 0.0 {
-            painter.rect_filled(
-                Rect::from_min_max(pos2(left, rect.top()), pos2(left + width, rect.bottom())),
-                CornerRadius::ZERO,
-                color,
-            );
-        }
-        left += width;
-    }
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for (value, color, name) in parts {
-            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 4.0, color);
-            ui.label(
-                RichText::new(format!("{} {} %", t(name), decimal(value, 0)))
-                    .font(regular(12.0))
-                    .color(palette.ink_soft),
-            );
-            ui.add_space(8.0);
-        }
-    });
+        ("Threads", balance.threads, palette.cpu),
+        ("Drivers", balance.drivers, palette.memory),
+        ("Not attributed", balance.unattributed, palette.warning),
+        ("Idle", (100.0 - balance.busy).max(0.0), palette.line),
+    ]
+    .map(|(name, value, color)| Share::new(t(name), value, color));
+    kit::share_bar(
+        ui,
+        t("Where the processor time went"),
+        format!("{} · {}", t("This computer"), clock(finished_ms)),
+        &parts,
+    );
 }
 
 fn result(
@@ -1192,6 +1149,7 @@ fn result(
     finished: &Finished,
     storm: Option<&Storm>,
     live: &[Node],
+    work: Option<&(String, Option<String>)>,
     action: &mut Option<Action>,
 ) {
     let report = &finished.report;
@@ -1250,7 +1208,7 @@ fn result(
     ui.add_space(10.0);
     kit::section_title(ui, "Where the processor time went");
     ui.add_space(4.0);
-    balance_bar(ui, &balance);
+    balance_bar(ui, &balance, report.finished_ms);
     ui.add_space(2.0);
     soft(ui, &balance_text(&balance, storm), 12.5);
     if !full.is_empty() {
@@ -1280,6 +1238,7 @@ fn result(
             ui,
             thread,
             finished.origin(&thread.process),
+            work,
             now(thread.process, live),
             report.finished_ms,
             action,
@@ -1427,11 +1386,13 @@ fn caption(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// Origin of the selected thread's process as known at the end of sampling.
+/// Origin of the selected thread's process as known at the end of sampling, with the agent and task
+/// it works for right now.
 fn origin_card(
     ui: &mut egui::Ui,
     thread: &HotThread,
     origin: Option<&Origin>,
+    work: Option<&(String, Option<String>)>,
     now: Now,
     finished_ms: u64,
     action: &mut Option<Action>,
@@ -1493,11 +1454,29 @@ fn origin_card(
             caption(ui, "Belongs to");
             ui.label(RichText::new(owner).font(semibold(13.0)));
         }
+        if let Some((title, task)) = work {
+            caption(ui, "Works for");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).font(semibold(13.0)));
+                if kit::glyph_button(ui, icon::BOLT, "Show agent").clicked() {
+                    *action = Some(Action::Agent(thread.process));
+                }
+            });
+            if let Some(task) = task {
+                soft(ui, task, 12.0);
+            }
+        }
         caption(ui, "Started by");
         if origin.chain.is_empty() && origin.unknown_parent.is_none() {
             soft(ui, t("No parent process"), 12.5);
         }
         for starter in origin.chain.iter().take(SHOWN_STARTERS) {
+            if starter.by_session {
+                faint(
+                    ui,
+                    t("Programs in between not known. The agent session leads on to:"),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("›")
@@ -1573,7 +1552,7 @@ fn origin_card(
         faint(
             ui,
             t(
-                "Recorded for exactly this process (PID and start time) when the measurement ended. The start chain shows which processes started it; it does not prove which of them caused its load.",
+                "Recorded for exactly this process (PID and start time). The start chain shows which processes started it; it does not prove which of them caused its load.",
             ),
         );
     });
@@ -1781,6 +1760,7 @@ mod tests {
                 session: 1,
                 command: None,
                 directory: Some(directory.into()),
+                inherited: Default::default(),
             });
         }
         let group = |parent: Option<u32>, name: &str, count: u32| mon_model::ChurnGroup {
@@ -1924,6 +1904,7 @@ mod tests {
                     command: Some(command.into()),
                     directory: (name == "claude.exe")
                         .then(|| r"C:\examples\shop\.worktrees\task-1".into()),
+                    inherited: Default::default(),
                 });
             };
         // The terminal's parent exited before the collector saw it.
@@ -1968,6 +1949,74 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The parent ended before the capture saw it. The agent session still leads to the agent, and
+    /// an agent found after the measurement completes the origin.
+    #[test]
+    fn origin_leads_on_to_the_agent_after_the_parent_ended() {
+        let key = |pid: u32| ProcKey { pid, start_time: 7 };
+        let meta = |pid: u32, parent: Option<u32>, parent_pid: u32, name: &str, carries: bool| {
+            mon_model::ProcMeta {
+                key: key(pid),
+                parent: parent.map(key),
+                parent_pid,
+                name: name.into(),
+                session: 1,
+                command: None,
+                directory: None,
+                inherited: mon_model::Inherited {
+                    sessions: carries
+                        .then(|| mon_model::AgentSession {
+                            agent: "claude".into(),
+                            id: "session-0001".into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    partial: false,
+                },
+            }
+        };
+        let mut catalog = Catalog::default();
+        catalog.insert(meta(40, None, 4711, "node.exe", true));
+        catalog.insert(meta(41, Some(40), 40, "esbuild.exe", true));
+        let report = Report {
+            threads: vec![HotThread {
+                process: key(41),
+                process_name: "esbuild.exe".into(),
+                tid: 1,
+                percent: 50.0,
+                seen_on: Vec::new(),
+                placement: ThreadPlacement::default(),
+            }],
+            seconds: 5.0,
+            finished_ms: 0,
+            cores: Vec::new(),
+            threads_total: 50.0,
+            own_cpu_ms: None,
+        };
+        let mut finished = Finished::new(report);
+        finished.read_origins(&catalog, 1);
+        let origin = finished.origin(&key(41)).expect("bekannt");
+        assert_eq!(origin.unknown_parent, Some(4711));
+        assert_eq!(origin.belongs_to.as_deref(), Some("claude · session-"));
+
+        catalog.insert(meta(20, None, 0, "claude.exe", false));
+        catalog.insert(meta(21, Some(20), 20, "bash.exe", true));
+        finished.read_origins(&catalog, 2);
+        let origin = finished.origin(&key(41)).expect("bekannt");
+        let chain: Vec<(&str, bool)> = origin
+            .chain
+            .iter()
+            .map(|starter| (starter.name.as_str(), starter.by_session))
+            .collect();
+        assert_eq!(chain, [("node.exe", false), ("claude.exe", true)]);
+        assert_eq!(origin.unknown_parent, None);
+        assert_eq!(origin.belongs_to.as_deref(), Some("claude"));
+
+        // Once the process is gone, its origin stays.
+        finished.read_origins(&Catalog::default(), 3);
+        assert!(finished.origin(&key(41)).is_some());
     }
 
     #[test]

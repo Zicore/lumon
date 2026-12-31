@@ -364,7 +364,8 @@ fn main() {
         };
         let sent = match input {
             Input::HostGone | Input::Host(ToPlugin::Shutdown) => return,
-            Input::Host(ToPlugin::Hello { .. }) => true,
+            // The host sends lists of agents only to extensions that ask for them.
+            Input::Host(ToPlugin::Hello { .. } | ToPlugin::Agents(_)) => true,
             Input::Host(ToPlugin::Health { id }) => output.send(&FromPlugin::Health { id }),
             Input::Host(ToPlugin::Remote(RemoteRequest::History {
                 device,

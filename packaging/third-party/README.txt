@@ -4,9 +4,9 @@ Lumon Windows distribution: third-party software
 Third-party licences, copyright notices and source rights remain in effect
 independently of Lumon. Lumon patches egui_glow 0.37.0 to handle zero-sized
 windows when reading screen pixels. The sensor libraries below are unmodified.
-RUST-NOTICES.txt includes the Rust dependencies and the embedded font licences
-(Hack, Noto Emoji, Ubuntu and egui icons). Build-only dependencies may also be
-listed. For dual-licensed Rust dependencies we use the MIT or Apache-2.0 option.
+RUST-NOTICES.txt covers the Windows and Linux packages, including the embedded
+fonts (Hack, Noto Emoji, Ubuntu and egui icons). It also lists build dependencies.
+For dual-licensed Rust dependencies we use the MIT or Apache-2.0 option.
 
 Sensor DLLs and their source
 ---------------------------

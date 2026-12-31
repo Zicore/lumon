@@ -1,0 +1,21 @@
+[package]
+name = "mon-agents-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The agents extension reads the local session files of Claude Code and Codex and reports what
+# each running agent is working on (ADR 0005, section 6). A separate process keeps large files and
+# their changing formats out of the app.
+
+[[bin]]
+name = "mon-plugin-agents"
+path = "src/main.rs"
+
+[dependencies]
+mon-collect = { path = "../../crates/collect" }
+mon-plugin = { path = "../../crates/plugin" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }

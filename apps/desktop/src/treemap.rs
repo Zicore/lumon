@@ -134,6 +134,7 @@ const MIN_INNER_SIZE: f32 = 26.0;
 const MIN_INNER_LABEL: f32 = 32.0;
 
 /// A tile without a key represents a group such as “Smaller items”.
+#[derive(Clone)]
 pub struct Item<K> {
     pub key: Option<K>,
     pub label: String,
@@ -164,16 +165,43 @@ pub struct Interaction<K> {
 
 /// Draw a labeled two-level treemap with hover highlighting and selection. Pass entries in
 /// descending order and use `total` as the denominator for tooltip percentages.
-pub fn show<K: Copy + PartialEq>(
+pub fn show<K: Copy + PartialEq + Send + Sync + 'static>(
     ui: &mut egui::Ui,
     height: f32,
     items: &[Item<K>],
     total: f64,
     selected: Option<K>,
-    value_text: &dyn Fn(f64) -> String,
+    title: &str,
+    source: Option<String>,
 ) -> Interaction<K> {
+    let (interaction, rect) = draw(ui, height, items, total, selected, true);
+    if crate::kit::expand_button(ui, rect.shrink(5.0), title) {
+        let snapshot = items.to_vec();
+        crate::chart_view::open(ui, title, None, source, move |ui, _| {
+            draw(ui, ui.available_height(), &snapshot, total, selected, false);
+        });
+    }
+    interaction
+}
+
+fn draw<K: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    height: f32,
+    items: &[Item<K>],
+    total: f64,
+    selected: Option<K>,
+    interactive: bool,
+) -> (Interaction<K>, Rect) {
+    let value_text = crate::theme::bytes;
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, height),
+        if interactive {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let painter = ui.painter_at(rect);
     let light = ui.ctx().theme() == egui::Theme::Light;
     let tile_text = if light {
@@ -343,8 +371,10 @@ pub fn show<K: Copy + PartialEq>(
         double_clicked: key.filter(|_| response.double_clicked()),
         back: response.secondary_clicked(),
     };
-    response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    interaction
+    if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    (interaction, rect)
 }
 
 fn dashed_outline(painter: &egui::Painter, area: Rect, color: Color32) {

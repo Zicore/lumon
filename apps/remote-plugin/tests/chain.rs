@@ -86,6 +86,7 @@ fn tick(time_ms: u64) -> Tick {
                 session: 0,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             })
             .collect(),
     }

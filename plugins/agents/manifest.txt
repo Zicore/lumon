@@ -1,0 +1,7 @@
+id=agents
+name=Agents
+version=0.1.0
+contract=3
+platform=windows-x86_64
+entry=mon-plugin-agents.exe
+capabilities=agents.sessions

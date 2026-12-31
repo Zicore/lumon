@@ -69,6 +69,7 @@ fn update(seq: u64, baseline: bool) -> Update {
         },
         usage: usage.clone(),
         churn: Vec::new(),
+        gpu_loads: Vec::new(),
     };
     let metas = if baseline {
         PROCESSES
@@ -81,6 +82,7 @@ fn update(seq: u64, baseline: bool) -> Update {
                 session: 0,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             })
             .collect()
     } else {

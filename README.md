@@ -8,10 +8,11 @@ Findings distinguish direct measurements from correlations with busy application
 
 ## Get started
 
-**Windows** — Download the ZIP from [Lumon releases](https://github.com/Zicore/lumon-releases/releases),
-extract the whole folder and start `lumon.exe` as a regular user. Keep the companion
-programs and the `plugins` directory together. The features below describe the
-current source tree and may differ from the latest package.
+Download the package for Windows or Linux (x86-64) from
+[Lumon releases](https://github.com/Zicore/lumon-releases/releases) and extract the
+whole folder. Start `lumon.exe` on Windows or `./lumon` on Linux as a regular user.
+Keep the companion programs and the `plugins` directory together. The features below
+describe the current source tree and may differ from the latest package.
 
 **Build from source** — Use [rustup](https://rustup.rs/) with the
 [pinned toolchain](rust-toolchain.toml). On Windows use the MSVC toolchain
@@ -30,7 +31,10 @@ Add `--demo` for sample data. **Settings** offers English and German.
 1. Open a finding on **Overview** or select a resource in **Performance**.
    Click or drag on a chart to inspect a point in time. Press `Esc` to return to live data.
 2. Select a process to inspect its resource use, command line and startup chain
-   when available. The chain identifies who launched the process.
+   when available. The chain identifies who launched the process. Programs
+   started by a coding agent count toward that agent, even in the background
+   after their shell has exited. Lumon recognizes them by the session ID that
+   Claude Code and Codex pass on. It keeps only this ID from their environment.
 3. For a live CPU spike, choose **Analysis → Analyze now**. The five-second
    sample shows busy threads. You can switch pages while it runs or cancel it.
 4. For an earlier incident, open **History**. **Recordings** lists the local
@@ -39,6 +43,49 @@ Add `--demo` for sample data. **Settings** offers English and German.
 Use `Ctrl+K` to search for a page, process or action, `/` to filter processes
 and `Space` to pause the view. **Storage** maps file sizes and growth between scans.
 **Autostarts** shows which entries run at sign-in.
+
+### See what coding agents are doing
+
+Turn on **Agents** under **Settings → Extensions** as a regular user. It is off by
+default and adds a page about the agents on this computer.
+
+![Agents page with bars that split CPU and GPU load by agent above cards for agents that wait for an answer or run tests and rendering](docs/images/lumon-agents.png)
+
+- The bars show who uses the processor and each graphics card. Each agent keeps its
+  color, usually named by its project and worktree. Other programs, the system and
+  load without a known program have their own symbols.
+- Agents that wait for your answer come first, then working and idle ones. A card
+  shows the running tests, builds and other tasks. Expand it to see the latest
+  request and the programs behind each task.
+- For past moments and other computers, the page shows programs and their load
+  without titles and tasks. The page only displays. Actions on a program stay in
+  its details.
+- Titles and tasks are available for Claude Code and Codex. Linux does not report
+  which programs use the graphics card.
+
+### Enlarge a chart
+
+Choose the diagonal arrows on a chart to open a large snapshot in the same
+window. In the top bar and dense tables, hover over a metric or focus its
+button to reveal the arrows. Capture continues while you inspect the snapshot.
+
+- Hover over a curve to read the time and value. Click or drag to pin a sample,
+  then use the left and right arrow keys to step through samples. Double-click
+  to release the pin. On a single curve, select **Peak** to jump to the highest
+  reading in the interval.
+- The snapshot uses the measurements behind the original chart. The daily
+  timeline shows the average CPU and RAM usage for each minute and the
+  highest response time measured during that minute. On application tracks,
+  hover to see the sample time or, for grouped readings, the interval and
+  its average. Small history curves use their recent samples. If a selected
+  drive stops reporting, its charts show a gap until readings resume.
+  Enlarging a chart cannot recover missing measurements.
+- When you enlarge a usage bar from the top bar or a process row, the date
+  and time beside the computer name identify the sample shown. If the
+  cursor falls between readings, Lumon shows the preceding sample.
+- Hover over a map to inspect sizes and shares. For navigation or changes to
+  the page's time selection, close the snapshot with **Esc**, the close button
+  or a click outside it.
 
 ## Capture and permissions
 
@@ -81,11 +128,17 @@ The default retention limits are 24 hours and 1 GiB.
 Command lines and paths can contain secrets. Lumon filters known patterns.
 Review reports, screenshots and recordings before sharing them.
 
+The **Agents** extension reads the local session files of Claude Code and Codex,
+which contain your conversations with them. Titles, requests and commands taken
+from these files stay in memory on this computer. They are not recorded or sent.
+Recordings do contain the session IDs of agents.
+See [data flow and limits](docs/adr/0005-plugins-remote.md#6-agents-extension).
+
 **Remote computers** is optional. Enable it under **Settings → Extensions**
 as a regular user to accept connections from paired Linux runners. A runner sends
 machine information, process names and measurements over TLS and can serve
-recorded history. Command lines and working directories require `--share-commands`
-on the runner. Compare the key with the runner log before allowing a computer.
+recorded history. Command lines, working directories and agent session IDs require
+`--share-commands` on the runner. Compare the key with the runner log before allowing a computer.
 Use **Revoke access** to disconnect it. See [pairing and data flow](docs/adr/0005-plugins-remote.md).
 
 ## Contributing

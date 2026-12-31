@@ -196,6 +196,21 @@ pub mod icon {
     pub const COPY: &str = "\u{E8C8}";
     pub const COMPUTER: &str = "\u{E977}";
     pub const AUTOSTART: &str = "\u{E7E8}";
+    pub const TESTS: &str = "\u{E9D5}";
+    pub const RENDER: &str = "\u{E8B2}";
+    pub const BUILD: &str = "\u{EC7A}";
+    pub const CHECKS: &str = "\u{EBE8}";
+    pub const SERVER: &str = "\u{E8F9}";
+    pub const INSTALL: &str = "\u{E896}";
+    pub const SUBAGENT: &str = "\u{E716}";
+    pub const BRANCH: &str = "\u{F003}";
+    pub const SCRIPT: &str = "\u{E943}";
+    pub const CONSOLE: &str = "\u{E756}";
+    pub const CLOCK: &str = "\u{E916}";
+    pub const APPS: &str = "\u{ECAA}";
+    pub const UNKNOWN: &str = "\u{E9CE}";
+    pub const SLEEP: &str = "\u{E708}";
+    pub const MESSAGE: &str = "\u{E8BD}";
 }
 
 /// Use Unicode symbols from egui's bundled fonts on Linux. Segoe MDL2 is unavailable there and
@@ -237,6 +252,21 @@ pub mod icon {
     pub const COPY: &str = "📋";
     pub const COMPUTER: &str = "🖥";
     pub const AUTOSTART: &str = "🚀";
+    pub const TESTS: &str = "☑";
+    pub const RENDER: &str = "🎬";
+    pub const BUILD: &str = "🔨";
+    pub const CHECKS: &str = "🐛";
+    pub const SERVER: &str = "🌐";
+    pub const INSTALL: &str = "📥";
+    pub const SUBAGENT: &str = "👥";
+    pub const BRANCH: &str = "🔀";
+    pub const SCRIPT: &str = "📜";
+    pub const CONSOLE: &str = "💻";
+    pub const CLOCK: &str = "⏳";
+    pub const APPS: &str = "🗖";
+    pub const UNKNOWN: &str = "❓";
+    pub const SLEEP: &str = "💤";
+    pub const MESSAGE: &str = "💬";
 }
 
 /// Fonts by role for regular text, semibold text and icons.
@@ -420,6 +450,15 @@ pub fn duration(seconds: u64) -> String {
     }
 }
 
+/// Like [`duration`] without the seconds of longer times, for places with little room.
+pub fn brief(seconds: u64) -> String {
+    if (60..3600).contains(&seconds) {
+        format!("{} min", seconds / 60)
+    } else {
+        duration(seconds)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +506,21 @@ mod tests {
             icon::PROCESS,
             icon::COPY,
             icon::COMPUTER,
+            icon::TESTS,
+            icon::RENDER,
+            icon::BUILD,
+            icon::CHECKS,
+            icon::SERVER,
+            icon::INSTALL,
+            icon::SUBAGENT,
+            icon::BRANCH,
+            icon::SCRIPT,
+            icon::CONSOLE,
+            icon::CLOCK,
+            icon::APPS,
+            icon::UNKNOWN,
+            icon::SLEEP,
+            icon::MESSAGE,
         ];
         let font = FontId::new(14.0, FontFamily::Name("icons".into()));
         let missing: Vec<&str> = ctx.fonts_mut(|fonts| {

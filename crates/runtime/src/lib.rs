@@ -229,7 +229,16 @@ fn start_recorder_thread(
     let thread = std::thread::spawn(move || {
         while let Ok(frame) = receiver.recv() {
             let result = recorder
-                .record(&frame, |key| shared.read().ok()?.catalog.get(key).cloned())
+                .record_with(
+                    &frame,
+                    |key| shared.read().ok()?.catalog.get(key).cloned(),
+                    |key| {
+                        shared
+                            .read()
+                            .map(|state| state.catalog.evidence(key))
+                            .unwrap_or_default()
+                    },
+                )
                 .and_then(|()| if flush() { recorder.flush() } else { Ok(()) });
             if let Err(error) = result
                 && let Ok(mut state) = shared.write()
@@ -363,31 +372,19 @@ fn apply_update(
 
 fn sync_catalog(target: &mut Catalog, source: &Catalog) {
     target.set_platform(source.platform());
-    if target.len() == source.len() {
-        return;
-    }
     for meta in source.iter() {
-        if !target.contains(&meta.key) {
-            target.insert(meta.clone());
-        }
+        target.merge(meta);
     }
 }
 
-/// Keep live processes, those appearing in history and their ancestors.
+/// Keep live processes, those appearing in history and everything that shows where they came from.
 fn cleanup_catalog(state: &mut Shared, source: &mut Catalog) {
     let mut keep: HashSet<ProcKey> = state.live.iter().copied().collect();
     for frame in &state.history {
         keep.extend(frame.usage.iter().map(|(key, _)| *key));
         keep.extend(frame.churn.iter().filter_map(|group| group.parent));
     }
-    let mut pending: Vec<ProcKey> = keep.iter().copied().collect();
-    while let Some(key) = pending.pop() {
-        if let Some(parent) = state.catalog.get(&key).and_then(|meta| meta.parent)
-            && keep.insert(parent)
-        {
-            pending.push(parent);
-        }
-    }
+    let keep = state.catalog.with_evidence(keep);
     state.catalog.retain(|key| keep.contains(key));
     source.retain(|key| keep.contains(key));
 }

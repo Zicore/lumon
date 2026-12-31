@@ -5,8 +5,8 @@
 //! readings.
 
 use mon_model::{
-    Capabilities, ChurnGroup, DiskMetric, FanMetric, Frame as ModelFrame, GpuMetric, ProcKey,
-    ProcMeta, ProcUsage, SensorMetric, SystemMetric,
+    AgentSession, Capabilities, ChurnGroup, DiskMetric, FanMetric, Frame as ModelFrame, GpuMetric,
+    Inherited, ProcKey, ProcMeta, ProcUsage, SensorMetric, SystemMetric,
 };
 
 use crate::messages::{
@@ -16,6 +16,8 @@ use crate::messages::{
 /// Maximum string length in bytes.
 pub const MAX_TEXT: usize = 4096;
 pub const MAX_PROCESSES: usize = 16_384;
+/// Maximum agent sessions per process.
+pub const MAX_SESSIONS: usize = 8;
 /// Maximum ticks in a baseline.
 pub const MAX_FRAMES: usize = 600;
 /// Item limit per list of CPU cores, disks, churn groups, CCDs or fans.
@@ -88,6 +90,16 @@ fn meta(meta: &ProcMeta) -> Meta {
         session: meta.session,
         command: meta.command.clone(),
         directory: meta.directory.clone(),
+        agent_sessions: meta
+            .inherited
+            .sessions
+            .iter()
+            .map(|session| crate::messages::AgentSession {
+                agent: session.agent.clone(),
+                id: session.id.clone(),
+            })
+            .collect(),
+        partial_environment: meta.inherited.partial,
     }
 }
 
@@ -344,6 +356,18 @@ fn model_meta(meta: Meta) -> Result<ProcMeta, String> {
             .directory
             .map(|value| text("directory", value))
             .transpose()?,
+        inherited: Inherited {
+            sessions: list("agent sessions", meta.agent_sessions, MAX_SESSIONS)?
+                .into_iter()
+                .map(|session| {
+                    Ok(AgentSession {
+                        agent: text("agent", session.agent)?,
+                        id: text("session", session.id)?,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+            partial: meta.partial_environment,
+        },
     })
 }
 
@@ -422,6 +446,8 @@ fn model_frame(frame: Frame) -> Result<ModelFrame, String> {
                 })
             })
             .collect::<Result<_, String>>()?,
+        // Runners report one card and no load per process.
+        gpu_loads: Vec::new(),
     })
 }
 
@@ -478,6 +504,13 @@ pub fn footprint(decoded: &Decoded) -> usize {
 /// transmission of any single tick that exceeds this limit.
 pub const MAX_PART_FOOTPRINT: usize = 1024 * 1024;
 
+fn sessions_footprint(sessions: &[AgentSession]) -> usize {
+    sessions
+        .iter()
+        .map(|session| std::mem::size_of::<AgentSession>() + session.agent.len() + session.id.len())
+        .sum()
+}
+
 /// Memory used by decoded process metadata.
 pub fn metas_footprint(metas: &[ProcMeta]) -> usize {
     metas
@@ -487,6 +520,7 @@ pub fn metas_footprint(metas: &[ProcMeta]) -> usize {
                 + meta.name.len()
                 + meta.command.as_ref().map_or(0, String::len)
                 + meta.directory.as_ref().map_or(0, String::len)
+                + sessions_footprint(&meta.inherited.sessions)
         })
         .sum()
 }
@@ -499,6 +533,7 @@ pub fn frames_footprint(frames: &[ModelFrame]) -> usize {
         .map(|frame| {
             size_of::<ModelFrame>()
                 + frame.usage.len() * size_of::<(ProcKey, ProcUsage)>()
+                + frame.gpu_loads.len() * size_of::<(ProcKey, mon_model::GpuLoads)>()
                 + frame.system.cpu_cores.len() * size_of::<f32>()
                 + frame.system.gpus.len() * size_of::<GpuMetric>()
                 + frame
@@ -652,6 +687,13 @@ mod tests {
             session: 0,
             command: None,
             directory: None,
+            inherited: Inherited {
+                sessions: vec![AgentSession {
+                    agent: "claude".to_string(),
+                    id: "session-0001".to_string(),
+                }],
+                partial: false,
+            },
         }];
         let usage = vec![(
             process(812),
@@ -709,6 +751,7 @@ mod tests {
                 count: 3,
                 cpu_percent: 0.5,
             }],
+            gpu_loads: Vec::new(),
         }];
         (metas, frames, usage)
     }

@@ -4,6 +4,7 @@ use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Stroke, pos2, v
 use mon_model::{Frame, GpuMetric, SystemMetric};
 
 use crate::app::{App, Page};
+use crate::chart_view::{Plot, Unit};
 use crate::charts::{self, TimeRange};
 use crate::i18n::{t, tf};
 use crate::kit::{self, Stat};
@@ -59,6 +60,20 @@ impl Metric<'_> {
                 .map(|fan| fan.rpm),
         };
         value.filter(|value| value.is_finite())
+    }
+
+    fn unit(self) -> Unit {
+        match self {
+            Self::Network => Unit::Rate,
+            Self::Temperature(_)
+            | Self::Thermal
+            | Self::CpuTemperature
+            | Self::BoardTemperature => Unit::Celsius,
+            Self::Power(_) | Self::CpuPower => Unit::Watts,
+            Self::BoardFan(_) => Unit::Rpm,
+            Self::Delay => Unit::Milliseconds,
+            _ => Unit::Percent,
+        }
     }
 
     fn text(self, value: Option<f32>) -> String {
@@ -138,6 +153,15 @@ struct Device {
     glyph: &'static str,
     color: Color32,
     metric: Metric<'static>,
+}
+
+impl Device {
+    fn chart_title(&self) -> &str {
+        match self.metric {
+            Metric::Temperature(_) => t("GPU temperature"),
+            _ => &self.title,
+        }
+    }
 }
 
 fn devices(app: &App, context: &egui::Context) -> Vec<Device> {
@@ -382,6 +406,17 @@ pub fn selector(app: &mut App, ui: &mut egui::Ui) {
                     &response,
                     &format!("{}: {}", device.title, device.subtitle),
                 );
+                if kit::expand_button(ui, body.shrink(6.0), device.chart_title()) {
+                    Plot::frames(
+                        app.data.source_frames(),
+                        app.range(),
+                        &|frame| device.metric.value(frame).unwrap_or(f32::NAN),
+                        device.color,
+                        device.metric.unit(),
+                        device.metric.max(app),
+                    )
+                    .open(ui, device.chart_title(), app.cursor_ms);
+                }
                 let response = response.on_hover_text(&device.subtitle);
                 if response.clicked() {
                     choose(app, &device);
@@ -482,6 +517,7 @@ fn graph(
     let input = charts::panel(
         ui,
         &charts::Track {
+            unit: metric.unit(),
             title,
             value_text: metric.text(value),
             color,
@@ -495,7 +531,7 @@ fn graph(
         app.cursor_ms,
         !app.is_frozen() && !app.is_reviewing(),
         height,
-        &|value| metric.text(Some(value)),
+        "",
         "Sensor unavailable",
     );
     if let Some(time) = input.set_cursor {
@@ -603,7 +639,7 @@ pub fn core_grid(app: &mut App, ui: &mut egui::Ui) {
                     colors(ui.ctx()).ink,
                 );
                 painter.text(
-                    pos2(rect.right() - 9.0, rect.top() + 7.0),
+                    pos2(rect.right() - 30.0, rect.top() + 7.0),
                     Align2::RIGHT_TOP,
                     metric.text(value),
                     semibold(11.5),
@@ -632,6 +668,18 @@ pub fn core_grid(app: &mut App, ui: &mut egui::Ui) {
                         &[&(index + 1).to_string(), &metric.text(value)],
                     ),
                 );
+                let title = format!("CPU {:02}", index + 1);
+                if kit::expand_button(ui, rect.shrink(3.0), &title) {
+                    Plot::frames(
+                        app.data.source_frames(),
+                        range,
+                        &|frame| metric.value(frame).unwrap_or(f32::NAN),
+                        color,
+                        metric.unit(),
+                        100.0,
+                    )
+                    .open(ui, &title, app.cursor_ms);
+                }
                 graph_input(app, &response, plot, range, metric);
             }
         });
@@ -1092,6 +1140,8 @@ mod tests {
             },
         ];
         let list = devices(&app, &egui::Context::default());
+        let sensors = list.iter().find(|item| item.page == Page::Sensors).unwrap();
+        assert_eq!(sensors.chart_title(), t("GPU temperature"));
         let drive = list
             .iter()
             .find(|device| device.drive.as_deref() == Some("D"))

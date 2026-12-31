@@ -19,6 +19,8 @@ use crate::{details, history, kit, overview, processes, resources, storage};
 pub enum Page {
     Computers,
     Overview,
+    /// What local agents are working on, with the Agents extension.
+    Agents,
     Processes,
     /// On-demand load analysis.
     Analysis,
@@ -124,6 +126,7 @@ pub struct App {
     pub background_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// Extensions and the machines they report.
     pub extensions: crate::extensions::Extensions,
+    pub agents: crate::agents::AgentsState,
     #[cfg(windows)]
     pub sensors: crate::sensors::SensorState,
 }
@@ -136,6 +139,7 @@ fn page_from_args() -> Page {
     };
     match args.get(position + 1).map(String::as_str) {
         Some("computers") => Page::Computers,
+        Some("agents") => Page::Agents,
         Some("processes" | "process-tree" | "single-processes") => Page::Processes,
         Some("analysis") => Page::Analysis,
         Some("cpu") => Page::Cpu,
@@ -325,6 +329,7 @@ impl App {
             #[cfg(windows)]
             background_job: None,
             extensions: crate::extensions::Extensions::default(),
+            agents: Default::default(),
             #[cfg(windows)]
             sensors: crate::sensors::SensorState::default(),
         };
@@ -452,6 +457,7 @@ impl App {
                     Instant::now(),
                 )
             },
+            agents: crate::agents::AgentsState::new(demo.then(crate::demo::agent_report)),
             #[cfg(windows)]
             sensors: crate::sensors::SensorState::detect(),
         };
@@ -660,8 +666,11 @@ impl App {
             ui.add_space(6.0);
         }
 
-        let simple: [(Page, &str, &str); 3] = [
-            (Page::Overview, icon::HOME, "Overview"),
+        self.rail_entry(ui, Page::Overview, icon::HOME, "Overview", None);
+        if crate::agents::available(self) {
+            self.rail_entry(ui, Page::Agents, icon::BOLT, "Agents", None);
+        }
+        let simple: [(Page, &str, &str); 2] = [
             (Page::Processes, icon::LIST, "Processes"),
             (Page::Cpu, icon::CPU, "Performance"),
         ];
@@ -902,6 +911,13 @@ impl App {
     fn poll_extensions(&mut self, context: &egui::Context) {
         let changes = self.extensions.poll(Instant::now());
         self.apply_extension_changes(changes);
+        let local = self.local_data();
+        let generation = local.generation;
+        if generation != self.agents.watched && self.extensions.follows_agents() {
+            let watch = crate::agent_work::watch(&local.tree, &local.catalog);
+            self.extensions.watch_agents(watch);
+            self.agents.watched = generation;
+        }
         if self.extensions.backlog() {
             // Schedule another frame soon, but limit the backlog processed per frame.
             context.request_repaint_after(Duration::from_millis(16));
@@ -1287,6 +1303,9 @@ impl App {
     }
 
     pub fn keyboard(&mut self, context: &egui::Context) {
+        if crate::chart_view::is_open(context) {
+            return;
+        }
         // Give this shortcut priority even when the filter has focus.
         if self.kill_request.is_none()
             && context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::K))
@@ -1352,6 +1371,100 @@ impl App {
         if let Some(page) = page {
             self.page = page;
         }
+    }
+
+    /// Lays out the whole window.
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("system_summary")
+            .exact_size(crate::topbar::HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(colors(ui.ctx()).sunken)
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
+            )
+            .show(ui, |ui| crate::topbar::show(self, ui));
+        egui::Panel::left("rail")
+            .exact_size(RAIL_WIDTH)
+            .frame(egui::Frame::new().fill(colors(ui.ctx()).raised))
+            .show(ui, |ui| self.rail(ui));
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(colors(ui.ctx()).surface)
+                    .inner_margin(egui::Margin::symmetric(12, 2))
+                    .stroke(egui::Stroke::new(1.0, colors(ui.ctx()).line)),
+            )
+            .show(ui, |ui| {
+                if self.page == Page::Computers {
+                    ui.label(t("Latest received values per computer"));
+                } else {
+                    self.status_bar(ui);
+                }
+            });
+
+        // Use the same selection details across pages except for startup entries, which have their
+        // own.
+        if self.selection.is_some()
+            && !matches!(
+                self.page,
+                Page::Settings | Page::Computers | Page::Autostarts
+            )
+        {
+            egui::Panel::right("details")
+                .exact_size(DETAILS_WIDTH)
+                .frame(
+                    egui::Frame::new()
+                        .fill(colors(ui.ctx()).raised)
+                        .inner_margin(14.0),
+                )
+                .show(ui, |ui| details::show(self, ui));
+        }
+
+        let device_rail = self.page.is_device() && ui.available_width() >= 950.0;
+        if device_rail {
+            egui::Panel::left("devices")
+                .exact_size(214.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(colors(ui.ctx()).sunken)
+                        .inner_margin(10.0),
+                )
+                .show(ui, |ui| crate::devices::selector(self, ui));
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(colors(ui.ctx()).surface)
+                    .inner_margin(14.0),
+            )
+            .show(ui, |ui| {
+                if self.page.is_device() && !device_rail {
+                    crate::devices::compact_selector(self, ui);
+                }
+                match self.page {
+                    Page::Computers => crate::computers::show(self, ui),
+                    Page::Overview => overview::show(self, ui),
+                    Page::Agents => crate::agents::show(self, ui),
+                    Page::Processes => processes::show(self, ui),
+                    Page::Analysis => crate::analysis::show(self, ui),
+                    Page::Cpu => resources::cpu(self, ui),
+                    Page::Memory => resources::memory(self, ui),
+                    Page::Disks => resources::disks(self, ui),
+                    Page::Gpu => resources::gpu(self, ui),
+                    Page::Network => resources::network(self, ui),
+                    Page::Storage => storage::show(self, ui),
+                    Page::History => history::show(self, ui),
+                    Page::Autostarts => crate::autostarts::show(self, ui),
+                    Page::Sensors => crate::devices::sensors(self, ui),
+                    Page::Settings => crate::settings::show(self, ui),
+                }
+            });
+
+        let context = ui.ctx().clone();
+        self.kill_dialog(&context);
+        crate::palette::show(self, &context);
+        crate::chart_view::show(&context, self);
     }
 }
 
@@ -1480,93 +1593,6 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("system_summary")
-            .exact_size(crate::topbar::HEIGHT)
-            .frame(
-                egui::Frame::new()
-                    .fill(colors(ui.ctx()).sunken)
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
-            )
-            .show(ui, |ui| crate::topbar::show(self, ui));
-        egui::Panel::left("rail")
-            .exact_size(RAIL_WIDTH)
-            .frame(egui::Frame::new().fill(colors(ui.ctx()).raised))
-            .show(ui, |ui| self.rail(ui));
-        egui::Panel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(colors(ui.ctx()).surface)
-                    .inner_margin(egui::Margin::symmetric(12, 2))
-                    .stroke(egui::Stroke::new(1.0, colors(ui.ctx()).line)),
-            )
-            .show(ui, |ui| {
-                if self.page == Page::Computers {
-                    ui.label(t("Latest received values per computer"));
-                } else {
-                    self.status_bar(ui);
-                }
-            });
-
-        // Use the same selection details across pages except for startup entries, which have their
-        // own.
-        if self.selection.is_some()
-            && !matches!(
-                self.page,
-                Page::Settings | Page::Computers | Page::Autostarts
-            )
-        {
-            egui::Panel::right("details")
-                .exact_size(DETAILS_WIDTH)
-                .frame(
-                    egui::Frame::new()
-                        .fill(colors(ui.ctx()).raised)
-                        .inner_margin(14.0),
-                )
-                .show(ui, |ui| details::show(self, ui));
-        }
-
-        let device_rail = self.page.is_device() && ui.available_width() >= 950.0;
-        if device_rail {
-            egui::Panel::left("devices")
-                .exact_size(214.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(colors(ui.ctx()).sunken)
-                        .inner_margin(10.0),
-                )
-                .show(ui, |ui| crate::devices::selector(self, ui));
-        }
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(colors(ui.ctx()).surface)
-                    .inner_margin(14.0),
-            )
-            .show(ui, |ui| {
-                if self.page.is_device() && !device_rail {
-                    crate::devices::compact_selector(self, ui);
-                }
-                match self.page {
-                    Page::Computers => crate::computers::show(self, ui),
-                    Page::Overview => overview::show(self, ui),
-                    Page::Processes => processes::show(self, ui),
-                    Page::Analysis => crate::analysis::show(self, ui),
-                    Page::Cpu => resources::cpu(self, ui),
-                    Page::Memory => resources::memory(self, ui),
-                    Page::Disks => resources::disks(self, ui),
-                    Page::Gpu => resources::gpu(self, ui),
-                    Page::Network => resources::network(self, ui),
-                    Page::Storage => storage::show(self, ui),
-                    Page::History => history::show(self, ui),
-                    Page::Autostarts => crate::autostarts::show(self, ui),
-                    Page::Sensors => crate::devices::sensors(self, ui),
-                    Page::Settings => crate::settings::show(self, ui),
-                }
-            });
-
-        let context = ui.ctx().clone();
-        self.kill_dialog(&context);
-        crate::palette::show(self, &context);
+        self.draw(ui);
     }
 }

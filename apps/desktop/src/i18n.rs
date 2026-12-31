@@ -76,7 +76,7 @@ const GERMAN_TEXTS: &[(&str, &str)] = &[
     ("Application", "Anwendung"),
     ("Agent", "Agent"),
     ("Process", "Prozess"),
-    ("Parent exited", "Eltern beendet"),
+    ("Without agent", "Ohne Agent"),
     (
         "For groups, PID and process name identify the representative process.",
         "Bei Gruppen gehören PID und Prozessname zum repräsentativen Prozess.",
@@ -478,6 +478,25 @@ const GERMAN_TEXTS: &[(&str, &str)] = &[
     ("Self {} % of a core", "Selbst {} % eines Kerns"),
     ("{} history", "{} Verlauf"),
     ("Recording: {}", "Aufzeichnung: {}"),
+    ("Enlarge chart", "Diagramm vergrößern"),
+    ("Snapshot", "Momentaufnahme"),
+    (
+        "Click to pin a sample · Left / Right to step through samples",
+        "Klick fixiert einen Messpunkt · Links / Rechts wechselt den Messpunkt",
+    ),
+    ("CPU (1 min average)", "CPU (Minutenmittel)"),
+    ("RAM (1 min average)", "RAM (Minutenmittel)"),
+    (
+        "Response time (1 min maximum)",
+        "Reaktionszeit (Minutenmaximum)",
+    ),
+    ("Average {}", "Mittelwert {}"),
+    ("Peak", "Höchstwert"),
+    ("Select peak", "Höchstwert auswählen"),
+    (
+        "Double-click to unpin · Left / Right to step through samples",
+        "Doppelklick löst die Fixierung · Links / Rechts wechselt den Messpunkt",
+    ),
     // Time
     ("Live", "Live"),
     ("Back to live view (Esc)", "Zurück zur Live-Ansicht (Esc)"),
@@ -520,7 +539,15 @@ const GERMAN_TEXTS: &[(&str, &str)] = &[
     // Details
     ("Close (Esc)", "Schließen (Esc)"),
     ("No longer running", "Läuft nicht mehr"),
-    ("Parent process has exited", "Elternprozess ist beendet"),
+    (
+        "The agent that started this has ended or could not be found",
+        "Der Agent, der das gestartet hat, ist beendet oder wurde nicht gefunden",
+    ),
+    ("Agent session", "Agent-Sitzung"),
+    (
+        "Session ID the agent passes to the programs it starts. It identifies the session in the agent's own history.",
+        "Sitzungskennung, die der Agent an seine Programme weitergibt. Unter ihr findet sich die Sitzung im Verlauf des Agenten.",
+    ),
     ("Read", "Lesen"),
     ("Write", "Schreiben"),
     ("Hard faults", "Hard Faults"),
@@ -828,8 +855,8 @@ const GERMAN_TEXTS: &[(&str, &str)] = &[
         "KI-Agent: ein Programmierassistent wie Claude Code, Codex oder OpenCode, erkannt am Programmnamen oder an der Kommandozeile. Was er startet, steht gesammelt unter seiner Sitzung.",
     ),
     (
-        "Parent exited: the program that started this process has ended. Such leftovers often come from closed or crashed programs.",
-        "Elternprozess beendet: Das Programm, das diesen Prozess gestartet hat, läuft nicht mehr. Solche Überbleibsel stammen oft von geschlossenen oder abgestürzten Programmen.",
+        "Without agent: an agent session started these programs, but the agent has ended or could not be found. The programs are still running.",
+        "Ohne Agent: Eine Agent-Sitzung hat diese Programme gestartet, der Agent ist aber beendet oder wurde nicht gefunden. Die Programme laufen noch.",
     ),
     (
         "Private memory in RAM (private working set), as in the lists and in Task Manager.",
@@ -1183,14 +1210,18 @@ const GERMAN_TEXTS: &[(&str, &str)] = &[
     ("No parent process", "Kein Elternprozess"),
     ("… {} more above", "… {} weitere darüber"),
     (
+        "Programs in between not known. The agent session leads on to:",
+        "Programme dazwischen nicht bekannt. Die Agentensitzung führt weiter zu:",
+    ),
+    (
         "Above that: PID {}, not known to the capture (ended or never seen)",
         "Darüber: PID {}, der Erfassung nicht bekannt (beendet oder nie gesehen)",
     ),
     ("Started", "Gestartet"),
     ("{} before the measurement ended", "{} vor Ende der Messung"),
     (
-        "Recorded for exactly this process (PID and start time) when the measurement ended. The start chain shows which processes started it; it does not prove which of them caused its load.",
-        "Festgehalten für genau diesen Prozess (PID und Startzeit) am Ende der Messung. Die Startkette zeigt, welche Prozesse ihn gestartet haben; sie belegt nicht, welcher davon seine Last verursacht hat.",
+        "Recorded for exactly this process (PID and start time). The start chain shows which processes started it; it does not prove which of them caused its load.",
+        "Festgehalten für genau diesen Prozess (PID und Startzeit). Die Startkette zeigt, welche Prozesse ihn gestartet haben; sie belegt nicht, welcher davon seine Last verursacht hat.",
     ),
     ("Analyze now", "Jetzt analysieren"),
     (
@@ -1316,6 +1347,146 @@ const GERMAN_TEXTS: &[(&str, &str)] = &[
     (
         "Short-lived processes are a possible source of the time not explained; that is a hint, not a measurement.",
         "Kurzlebige Prozesse sind eine mögliche Quelle der nicht erklärten Zeit; das ist ein Hinweis, keine Messung.",
+    ),
+    ("Tests", "Tests"),
+    ("Rendering", "Rendern"),
+    ("Build", "Build"),
+    ("Checks", "Prüfung"),
+    ("Server", "Server"),
+    ("Installation", "Installation"),
+    ("Subagent", "Unteragent"),
+    ("Git", "Git"),
+    ("Script", "Skript"),
+    ("the agents themselves", "die Agenten selbst"),
+    ("the agent itself", "der Agent selbst"),
+    ("Shared by {} sessions", "Gemeinsam für {} Sitzungen"),
+    (
+        "Titles and tasks come from files on this computer. For other computers, only their programs are known.",
+        "Titel und Aufgaben stammen aus Dateien auf diesem Rechner. Bei anderen Rechnern sind nur die Programme bekannt.",
+    ),
+    (
+        "Titles and tasks are not recorded. For past moments, only the programs are known.",
+        "Titel und Aufgaben werden nicht aufgezeichnet. Für vergangene Zeitpunkte sind nur die Programme bekannt.",
+    ),
+    (
+        "The Agents extension is off. Without it, titles and tasks are missing.",
+        "Die Erweiterung „Agents“ ist ausgeschaltet. Ohne sie fehlen Titel und Aufgaben.",
+    ),
+    (
+        "The Agents extension stopped: {}. Titles and tasks are missing.",
+        "Die Erweiterung „Agents“ wurde beendet: {}. Titel und Aufgaben fehlen.",
+    ),
+    (
+        "The Agents extension restarts shortly: {}",
+        "Die Erweiterung „Agents“ startet gleich neu: {}",
+    ),
+    ("Agents working", "Agenten bei der Arbeit"),
+    ("Running tasks", "Laufende Aufgaben"),
+    ("Memory of the agents", "Speicher der Agenten"),
+    ("Who uses the computer", "Wer den Rechner auslastet"),
+    ("Graphics cards", "Grafikkarten"),
+    (
+        "Programs and the whole processor are measured at slightly different times. Together, the programs come to more than its {}.",
+        "Programme und der ganze Prozessor werden zu leicht verschiedenen Zeiten gemessen. Zusammen ergeben die Programme hier mehr als dessen {}.",
+    ),
+    ("Running for {}", "Läuft seit {}"),
+    ("Further agents", "Weitere Agenten"),
+    ("Other programs", "Andere Programme"),
+    (
+        "Not attributed: mostly programs that started and ended between two measurements.",
+        "Nicht zugeordnet: vor allem Programme, die zwischen zwei Messungen begannen und endeten.",
+    ),
+    (
+        "Not attributed: mostly programs that started and ended between two measurements. With administrator rights, Lumon captures such short programs too: Settings → Capture permissions.",
+        "Nicht zugeordnet: vor allem Programme, die zwischen zwei Messungen begannen und endeten. Mit Administratorrechten erfasst Lumon auch solche kurzen Programme: Einstellungen → Erfassungsrechte.",
+    ),
+    ("Not known", "Nicht bekannt"),
+    (
+        "This recording does not tell which graphics card a program used. The loads cover all cards.",
+        "Diese Aufzeichnung nennt nicht, welche Grafikkarte ein Programm nutzte. Die Werte gelten für alle Karten zusammen.",
+    ),
+    (
+        "This computer does not report which programs use its graphics card.",
+        "Dieser Rechner meldet nicht, welche Programme seine Grafikkarte nutzen.",
+    ),
+    (
+        "Not attributed: load the graphics card reports without naming a program for it.",
+        "Nicht zugeordnet: Last, zu der die Grafikkarte kein Programm nennt.",
+    ),
+    (
+        "Programs can use different parts of the graphics card at the same time. Their loads then add up to more than the {} of the whole card.",
+        "Programme können gleichzeitig verschiedene Teile der Grafikkarte nutzen. Zusammen ergeben sie dann mehr als die {} der ganzen Karte.",
+    ),
+    (
+        "Agents hold {} of graphics memory.",
+        "Agenten belegen {} Grafikspeicher.",
+    ),
+    ("Graphics memory", "Grafikspeicher"),
+    ("Graphics memory {}", "Grafikspeicher {}"),
+    (
+        "Programs that have just ended · {}",
+        "Gerade beendete Programme · {}",
+    ),
+    ("Working agents", "Arbeitende Agenten"),
+    (
+        "No agent is working right now.",
+        "Gerade arbeitet kein Agent.",
+    ),
+    ("Still running without an agent", "Läuft ohne Agent weiter"),
+    ("Idle agents ({})", "Agenten ohne Auftrag ({})"),
+    ("No agent is running", "Kein Agent läuft"),
+    (
+        "As soon as Claude Code, Codex or another agent starts on this computer, it appears here with its tasks and their programs.",
+        "Sobald Claude Code, Codex oder ein anderer Agent auf diesem Rechner startet, erscheint er hier mit seinen Aufgaben und deren Programmen.",
+    ),
+    ("Working", "Arbeitet"),
+    ("Working for {}", "Arbeitet seit {}"),
+    ("Waiting for your answer", "Wartet auf deine Antwort"),
+    (
+        "Waiting for your answer for {}",
+        "Wartet seit {} auf deine Antwort",
+    ),
+    (
+        "Turn finished, tasks run on",
+        "Fertig, Aufgaben laufen weiter",
+    ),
+    (
+        "Turn finished {} ago, tasks run on",
+        "Vor {} fertig, Aufgaben laufen weiter",
+    ),
+    ("Idle for {}", "Ohne Auftrag seit {}"),
+    ("The agent has ended", "Der Agent ist beendet"),
+    ("No current task", "Keine laufende Aufgabe"),
+    ("Latest statement", "Letzte Aussage"),
+    ("Latest request", "Letzter Auftrag"),
+    ("Tasks", "Aufgaben"),
+    ("1 more task · {}", "1 weitere Aufgabe · {}"),
+    ("{} more tasks · {}", "{} weitere Aufgaben · {}"),
+    ("Show less", "Weniger anzeigen"),
+    (
+        "Show request, tasks and programs",
+        "Auftrag, Aufgaben und Programme anzeigen",
+    ),
+    (
+        "Runs in the background while the agent continues.",
+        "Läuft im Hintergrund, während der Agent weiterarbeitet.",
+    ),
+    ("{} more programs · {}", "{} weitere Programme · {}"),
+    ("Show fewer programs", "Weniger Programme anzeigen"),
+    ("Helper programs of the agent", "Hilfsprogramme des Agenten"),
+    (
+        "Opens the details of the agent and all its programs",
+        "Öffnet die Details des Agenten und aller seiner Programme",
+    ),
+    ("Works for", "Arbeitet für"),
+    ("Show agent", "Agent anzeigen"),
+    (
+        "The Agents page is now in the navigation",
+        "Die Seite „Agenten“ steht jetzt in der Navigation",
+    ),
+    (
+        "Adds the Agents page: what the agents on this computer are working on, with their tests and builds. Reads the local session files of Claude Code and Codex. The texts stay on this computer and are not recorded.",
+        "Ergänzt die Seite „Agenten“: woran die Agenten auf diesem Rechner arbeiten, mit ihren Tests und Builds. Liest die lokalen Sitzungsdateien von Claude Code und Codex. Die Texte bleiben auf diesem Rechner und werden nicht aufgezeichnet.",
     ),
 ];
 

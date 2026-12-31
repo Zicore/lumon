@@ -33,7 +33,7 @@ pub struct Options {
     pub names: Option<String>,
     /// Key and pairing directory used to connect to the host computer.
     pub uplink: Option<std::path::PathBuf>,
-    /// Send command lines and working directories. Requires explicit opt-in because they can
+    /// Send command lines, working directories and agent sessions. Requires opt-in because they can
     /// contain secrets.
     pub share_commands: bool,
 }

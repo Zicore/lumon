@@ -1,4 +1,4 @@
-"""Refresh the Windows distribution's checked-in third-party notices.
+"""Refresh the Windows and Linux distributions' checked-in third-party notices.
 
 Run after cargo fetch and dotnet restore sidecars/sensors/MonSensors.csproj.
 Only dependency metadata/licences and public upstream sources are copied.
@@ -29,33 +29,39 @@ def write(name, text):
     (OUT / name).write_text(text, encoding="utf-8", newline="\n")
 
 
-metadata = json.loads(subprocess.check_output([
-    "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-    "--filter-platform", "x86_64-pc-windows-msvc",
-], cwd=ROOT))
-nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-roots = {p["id"] for p in metadata["packages"] if p["name"] in (
-    "mon-desktop", "mon-cli", "mon-collectord", "mon-remote-plugin",
-)}
-pending = list(roots)
-included = set()
-while pending:
-    package = pending.pop()
-    if package in included:
-        continue
-    included.add(package)
-    pending.extend(d["pkg"] for d in nodes[package]["deps"]
-                   if any(k["kind"] != "dev" for k in d["dep_kinds"]))
+def distribution_packages(target, programs):
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+        "--filter-platform", target,
+    ], cwd=ROOT))
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    packages = {p["id"]: p for p in metadata["packages"]}
+    workspace = {packages[key]["name"]: key for key in metadata["workspace_members"]}
+    pending = [workspace[name] for name in programs]
+    included = {}
+    while pending:
+        package = pending.pop()
+        if package in included:
+            continue
+        included[package] = packages[package]
+        pending.extend(d["pkg"] for d in nodes[package]["deps"]
+                       if any(k["kind"] != "dev" for k in d["dep_kinds"]))
+    return included
 
-sections = ["Third-party Rust dependencies of the Windows distribution.\n"
+
+# Follow each platform's own dependency edges, then include shared licences once.
+common = ("mon-desktop", "mon-remote-plugin", "mon-agents-plugin")
+packages = distribution_packages("x86_64-pc-windows-msvc", (*common, "mon-cli", "mon-collectord"))
+packages.update(distribution_packages("x86_64-unknown-linux-gnu", (*common, "mon-runner")))
+sections = ["Third-party Rust dependencies of the Windows and Linux distributions.\n"
             "Includes build dependencies; some may not contribute runtime code.\n"
             "Where a licence offers alternatives, the MIT or Apache-2.0 option is used.\n"]
 upstream_licences = {}
-for p in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
+for p in sorted(packages.values(), key=lambda p: (p["name"], p["version"])):
     directory = Path(p["manifest_path"]).parent
     # Crates under vendor/ are published crates with a local patch ([patch.crates-io]).
     vendored = directory.is_relative_to(ROOT / "vendor")
-    if p["id"] not in included or not (p["source"] or vendored):
+    if not (p["source"] or vendored):
         continue
     files = sorted(f for f in directory.rglob("*") if f.is_file() and
                    (f.name.lower().startswith(("license", "licence", "copying", "notice"))

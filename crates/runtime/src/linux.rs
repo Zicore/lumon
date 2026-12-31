@@ -42,9 +42,7 @@ fn capture(
     // Import metadata so historical frames retain their program associations.
     if let Ok(state) = shared.read() {
         for meta in state.catalog.iter() {
-            if !collector.catalog.contains(&meta.key) {
-                collector.catalog.insert(meta.clone());
-            }
+            collector.catalog.merge(meta);
         }
     }
     // Only the app holds the lock, so no other process requests a flush.

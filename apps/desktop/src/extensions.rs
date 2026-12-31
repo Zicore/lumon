@@ -12,10 +12,12 @@ use std::time::Instant;
 
 use mon_collect::catalog::{Catalog, Platform};
 use mon_model::{BootId, Capabilities, SourceId, SourceInfo};
-use mon_plugin::host::{Event, Plugin};
-use mon_plugin::manifest::{self, Manifest};
+use mon_plugin::host::{Event, Plugin, State};
+use mon_plugin::manifest::{self, Capability, Manifest};
 use mon_plugin::package::{self, Package};
-use mon_plugin::protocol::{HistoryAnswer, RemoteRequest, RemoteState, SourceDescription};
+use mon_plugin::protocol::{
+    AgentReport, AgentWatch, HistoryAnswer, RemoteRequest, RemoteState, SourceDescription,
+};
 
 /// Maximum wait for the final part of a history response.
 const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -65,11 +67,22 @@ pub struct Entry {
     pub feeds: HashMap<u32, Feed>,
     /// Latest reported connection state, only for `network.listen`.
     pub remote: Option<RemoteState>,
+    /// What the local agents are working on, only for `agents.sessions`. The texts stay in memory
+    /// here. They never reach recordings, reports or other computers.
+    pub agents: Option<AgentReport>,
+    /// Agents the running extension was told to follow.
+    watched: Option<AgentWatch>,
 }
 
 impl Entry {
     pub fn enabled(&self) -> bool {
         self.plugin.as_ref().is_some_and(Plugin::enabled)
+    }
+
+    fn can(&self, capability: Capability) -> bool {
+        self.manifest
+            .as_ref()
+            .is_ok_and(|manifest| manifest.capabilities.contains(&capability))
     }
 }
 
@@ -210,6 +223,8 @@ impl Extensions {
                         manifest: found.manifest,
                         feeds: HashMap::new(),
                         remote: None,
+                        agents: None,
+                        watched: None,
                     }
                 })
                 .collect(),
@@ -238,6 +253,7 @@ impl Extensions {
             return;
         };
         entry.remote = None;
+        entry.agents = None;
         if enabled {
             plugin.enable(now);
         } else {
@@ -294,6 +310,7 @@ impl Extensions {
                 for event in events {
                     match event {
                         Event::Remote(state) => entry.remote = Some(state),
+                        Event::Agents(report) => entry.agents = Some(report),
                         Event::History(answer) => {
                             let source = source_id(&id, answer.source);
                             receive_history(&mut self.history, source, answer);
@@ -318,8 +335,44 @@ impl Extensions {
                     break;
                 }
             }
+            if plugin.state() != &State::Running {
+                // After a restart the extension knows nothing, and its last report grows stale.
+                entry.watched = None;
+                entry.agents = None;
+            }
         }
         changes
+    }
+
+    /// Enabled extension that follows agent sessions.
+    pub fn agents(&self) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.enabled() && entry.can(Capability::AgentSessions))
+    }
+
+    /// Whether a running extension follows agent sessions.
+    pub fn follows_agents(&self) -> bool {
+        self.agents()
+            .and_then(|entry| entry.plugin.as_ref())
+            .is_some_and(|plugin| plugin.state() == &State::Running)
+    }
+
+    /// Tells the extension which agents run, if that changed.
+    pub fn watch_agents(&mut self, watch: AgentWatch) {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.enabled() && entry.can(Capability::AgentSessions))
+        else {
+            return;
+        };
+        if entry.watched.as_ref() != Some(&watch)
+            && let Some(plugin) = &mut entry.plugin
+            && plugin.watch_agents(watch.clone()).is_ok()
+        {
+            entry.watched = Some(watch);
+        }
     }
 
     pub fn feeds(&self) -> impl Iterator<Item = &Feed> {
@@ -348,6 +401,8 @@ impl Extensions {
                 refused: None,
                 feeds: HashMap::new(),
                 remote: None,
+                agents: None,
+                watched: None,
             });
         }
         let entry = self
@@ -373,12 +428,7 @@ impl Extensions {
     /// Find the extension and device behind a source that accepts connections.
     fn device_of(&self, source: SourceId) -> Option<(usize, u32)> {
         self.entries.iter().enumerate().find_map(|(index, entry)| {
-            let listens = entry.manifest.as_ref().is_ok_and(|manifest| {
-                manifest
-                    .capabilities
-                    .contains(&mon_plugin::manifest::Capability::NetworkListen)
-            });
-            if !listens {
+            if !entry.can(Capability::NetworkListen) {
                 return None;
             }
             entry
@@ -583,8 +633,8 @@ fn handle(extension: &str, feeds: &mut HashMap<u32, Feed>, event: Event) -> Vec<
             }
             Vec::new()
         }
-        // `Extensions::poll` handles this extension-wide event.
-        Event::Remote(_) | Event::History(_) => Vec::new(),
+        // `Extensions::poll` handles these extension-wide events.
+        Event::Remote(_) | Event::History(_) | Event::Agents(_) => Vec::new(),
     }
 }
 
@@ -623,6 +673,7 @@ mod tests {
                 session: 0,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             }],
             frames: vec![Frame {
                 time_ms,
@@ -699,6 +750,7 @@ mod tests {
                     session: 1,
                     command: None,
                     directory: None,
+                    inherited: Default::default(),
                 })
                 .collect()
         };
@@ -800,6 +852,7 @@ mod tests {
                     session: 1,
                     command: None,
                     directory: None,
+                    inherited: Default::default(),
                 })
                 .collect(),
             live: (1..=count).map(key).collect(),
@@ -853,6 +906,7 @@ mod tests {
             session: 0,
             command: None,
             directory: None,
+            inherited: Default::default(),
         };
         let busy = vec![(
             key(901),
@@ -1074,6 +1128,7 @@ mod tests {
                 session: 0,
                 command: None,
                 directory: None,
+                inherited: Default::default(),
             }],
             frames: vec![Frame {
                 time_ms: 1000,

@@ -8,11 +8,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Version 2 supports all graphics adapters ([`SourceDescription::gpu_names`] and a GPU list per
-/// frame). The new field layout breaks compatibility with the old postcard encoding, so the
-/// contract requires a new major version.
-pub const CONTRACT_MAJOR: u16 = 2;
-/// Minor version 1 adds remote pairing ([`RemoteRequest`], [`RemoteState`]).
-pub const CONTRACT_MINOR: u16 = 1;
+/// frame). Version 3 adds the agent session to process metadata. A new field layout breaks
+/// compatibility with the old postcard encoding, so the contract requires a new major version.
+pub const CONTRACT_MAJOR: u16 = 3;
+/// Minor version 1 adds remote pairing ([`RemoteRequest`], [`RemoteState`]). Minor version 2 adds
+/// agent sessions ([`AgentWatch`], [`AgentReport`]).
+pub const CONTRACT_MINOR: u16 = 2;
 /// Message size limit, checked before allocation.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// Maximum simultaneous sources per extension. Extensions choose their own numbers and should
@@ -22,6 +23,10 @@ pub const MAX_SOURCES: u32 = 8;
 pub const DATA_DIR: &str = "MON_PLUGIN_DATA";
 /// Maximum devices in a [`RemoteState`].
 pub const MAX_DEVICES: usize = 32;
+/// Maximum agent processes in an [`AgentWatch`] and tasks in an [`AgentReport`].
+pub const MAX_AGENTS: usize = 64;
+/// Maximum running calls per [`AgentTask`].
+pub const MAX_CALLS: usize = 16;
 
 /// Messages from the host to the extension.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +43,81 @@ pub enum ToPlugin {
     Shutdown,
     /// Only for extensions with `network.listen`.
     Remote(RemoteRequest),
+    /// Only for extensions with `agents.sessions`. Replaces the previous list.
+    Agents(AgentWatch),
+}
+
+/// Agents running on this computer whose sessions the extension should follow.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWatch {
+    pub processes: Vec<AgentProcess>,
+    /// Settings folders of agents seen in the command lines of their programs, in addition to the
+    /// default folders.
+    pub folders: Vec<String>,
+}
+
+/// A running agent process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProcess {
+    /// `claude` or `codex`.
+    pub agent: String,
+    pub pid: u32,
+    /// Start time as in [`mon_model::ProcKey`]. Distinguishes reused PIDs.
+    pub start_time: u64,
+    /// Sessions known from the process environment. One process can serve several.
+    pub sessions: Vec<String>,
+}
+
+/// What the watched agents are working on. Replaces the previous report.
+///
+/// The texts come from local session files. They stay in the app's memory and must not enter
+/// recordings, reports or connections to other computers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub tasks: Vec<AgentTask>,
+}
+
+/// One agent session. Every text is optional because the file formats are internal to the agents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTask {
+    pub agent: String,
+    pub pid: u32,
+    pub start_time: u64,
+    pub session: String,
+    pub title: Option<String>,
+    pub state: AgentState,
+    /// Start of the current state in milliseconds since the Unix epoch.
+    pub since_ms: Option<u64>,
+    /// Latest request to the agent.
+    pub request: Option<String>,
+    /// Latest statement by the agent.
+    pub statement: Option<String>,
+    /// Calls without a result yet, oldest first.
+    pub calls: Vec<AgentCall>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    /// The session files do not say.
+    #[default]
+    Unknown,
+    Working,
+    /// Needs an answer or a permission to go on.
+    Waiting,
+    /// Finished its turn and waits for the next request.
+    Idle,
+}
+
+/// A tool call in progress.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCall {
+    pub tool: String,
+    /// Description given by the agent.
+    pub purpose: Option<String>,
+    pub command: Option<String>,
+    pub started_ms: Option<u64>,
+    /// The agent continues while this call runs.
+    pub background: bool,
 }
 
 /// Actions the owner can initiate in the app for remote computers.
@@ -167,12 +247,16 @@ pub enum FromPlugin {
     Remote(RemoteState),
     /// Part of a response to [`RemoteRequest::History`].
     History(HistoryAnswer),
+    /// Only from extensions with `agents.sessions`.
+    Agents(AgentReport),
 }
 
 /// Additional limits per extension message. A payload under 1 MiB can occupy several times that
 /// much memory after decoding, so lists and strings have individual limits.
 pub const MAX_TEXT: usize = 4096;
 pub const MAX_PROCESSES: usize = 16_384;
+/// Maximum agent sessions per process.
+pub const MAX_SESSIONS: usize = 8;
 /// A baseline may include the diagnostic history window.
 pub const MAX_FRAMES: usize = 600;
 /// Limit for cores, drives, fans, groups and capabilities.
@@ -215,6 +299,12 @@ fn check_metas(metas: &[mon_model::ProcMeta]) -> Result<(), String> {
         text("name", &meta.name)?;
         text("command", meta.command.as_deref().unwrap_or_default())?;
         text("directory", meta.directory.as_deref().unwrap_or_default())?;
+        let sessions = &meta.inherited.sessions;
+        list("agent sessions", sessions.len(), MAX_SESSIONS)?;
+        for session in sessions {
+            text("agent", &session.agent)?;
+            text("session", &session.id)?;
+        }
     }
     Ok(())
 }
@@ -224,6 +314,7 @@ fn check_frames(frames: &[mon_model::Frame]) -> Result<(), String> {
     for frame in frames {
         list("usage", frame.usage.len(), MAX_PROCESSES)?;
         unique("frame usage", frame.usage.iter().map(|(key, _)| key))?;
+        list("gpu loads", frame.gpu_loads.len(), MAX_PROCESSES)?;
         list("churn", frame.churn.len(), MAX_ITEMS)?;
         list("cores", frame.system.cpu_cores.len(), MAX_ITEMS)?;
         list("disks", frame.system.disks.len(), MAX_ITEMS)?;
@@ -245,6 +336,24 @@ fn check_frames(frames: &[mon_model::Frame]) -> Result<(), String> {
     Ok(())
 }
 
+fn agent_task_texts(task: &AgentTask) -> impl Iterator<Item = &str> {
+    [task.agent.as_str(), task.session.as_str()]
+        .into_iter()
+        .chain(
+            [&task.title, &task.request, &task.statement]
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
+        .chain(task.calls.iter().flat_map(|call| {
+            [
+                call.tool.as_str(),
+                call.purpose.as_deref().unwrap_or_default(),
+                call.command.as_deref().unwrap_or_default(),
+            ]
+        }))
+}
+
 fn metas_size(metas: &[mon_model::ProcMeta]) -> usize {
     metas
         .iter()
@@ -253,6 +362,16 @@ fn metas_size(metas: &[mon_model::ProcMeta]) -> usize {
                 + meta.name.len()
                 + meta.command.as_ref().map_or(0, String::len)
                 + meta.directory.as_ref().map_or(0, String::len)
+                + meta
+                    .inherited
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        std::mem::size_of::<mon_model::AgentSession>()
+                            + session.agent.len()
+                            + session.id.len()
+                    })
+                    .sum::<usize>()
         })
         .sum()
 }
@@ -354,6 +473,14 @@ pub fn check(message: &FromPlugin) -> Result<(), String> {
             }
             Ok(())
         }
+        FromPlugin::Agents(report) => {
+            list("agent tasks", report.tasks.len(), MAX_AGENTS)?;
+            for task in &report.tasks {
+                list("agent calls", task.calls.len(), MAX_CALLS)?;
+                agent_task_texts(task).try_for_each(|value| text("agent text", value))?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -412,6 +539,17 @@ pub fn footprint(message: &FromPlugin) -> usize {
                     .flatten()
                     .map(String::len)
                     .sum::<usize>()
+        }
+        FromPlugin::Agents(report) => {
+            base + report
+                .tasks
+                .iter()
+                .map(|task| {
+                    size_of::<AgentTask>()
+                        + task.calls.len() * size_of::<AgentCall>()
+                        + agent_task_texts(task).map(str::len).sum::<usize>()
+                })
+                .sum::<usize>()
         }
     }
 }
@@ -495,6 +633,7 @@ mod tests {
             session: 0,
             command: None,
             directory: None,
+            inherited: Default::default(),
         };
         let update = |metas, live| FromPlugin::Update {
             source: 0,
@@ -520,6 +659,28 @@ mod tests {
         let large = update(Vec::new(), keys);
         assert!(footprint(&large) >= 10_000 * std::mem::size_of::<mon_model::ProcKey>());
         assert!(footprint(&large) > footprint(&small));
+    }
+
+    #[test]
+    fn agent_reports_are_limited_and_counted() {
+        let task = |title: String, calls: usize| AgentTask {
+            agent: "claude".to_string(),
+            title: Some(title),
+            calls: vec![AgentCall::default(); calls],
+            ..AgentTask::default()
+        };
+        let report = |tasks| FromPlugin::Agents(AgentReport { tasks });
+        let short = report(vec![task("a".to_string(), 1)]);
+        let long = report(vec![task("x".repeat(MAX_TEXT), 1)]);
+        assert_eq!(check(&long), Ok(()));
+        assert_eq!(footprint(&long) - footprint(&short), MAX_TEXT - 1);
+        for refused in [
+            report(vec![task("x".repeat(MAX_TEXT + 1), 0)]),
+            report(vec![task(String::new(), MAX_CALLS + 1)]),
+            report(vec![AgentTask::default(); MAX_AGENTS + 1]),
+        ] {
+            assert!(check(&refused).is_err());
+        }
     }
 
     #[test]

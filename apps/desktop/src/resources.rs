@@ -2,9 +2,10 @@
 
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, pos2, vec2};
 use mon_collect::tree::Node;
-use mon_model::{Frame, ProcKey, SystemMetric};
+use mon_model::{DiskMetric, Frame, ProcKey, SystemMetric};
 
 use crate::app::App;
+use crate::chart_view::Unit;
 use crate::charts::{TimeRange, Track, auto_max, draw_bar};
 use crate::devices::GpuIndex;
 use crate::i18n::{t, tf};
@@ -22,12 +23,11 @@ fn current(app: &App) -> Option<SystemMetric> {
 }
 
 /// Draw the tracks and set the cursor.
-fn charts(app: &mut App, ui: &mut egui::Ui, tracks: &[Track], formats: &[&dyn Fn(f32) -> String]) {
-    debug_assert_eq!(tracks.len(), formats.len());
+fn charts(app: &mut App, ui: &mut egui::Ui, tracks: &[Track], context: &str) {
     let columns = if ui.available_width() >= 680.0 { 2 } else { 1 };
-    for (row, formats) in tracks.chunks(columns).zip(formats.chunks(columns)) {
+    for row in tracks.chunks(columns) {
         ui.columns(row.len(), |columns| {
-            for ((column, track), format) in columns.iter_mut().zip(row).zip(formats) {
+            for (column, track) in columns.iter_mut().zip(row) {
                 let input = crate::charts::panel(
                     column,
                     track,
@@ -36,7 +36,7 @@ fn charts(app: &mut App, ui: &mut egui::Ui, tracks: &[Track], formats: &[&dyn Fn
                     app.cursor_ms,
                     !app.is_frozen() && !app.is_reviewing(),
                     TRACK_HEIGHT,
-                    *format,
+                    context,
                     "No data",
                 );
                 if let Some(time) = input.set_cursor {
@@ -188,7 +188,7 @@ fn memory_body(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         let (bars, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let painter = ui.painter_at(bars);
-        for (row, (title, share, available)) in [
+        let rows = [
             (
                 "RAM",
                 system.memory_used_percent() / 100.0,
@@ -199,10 +199,8 @@ fn memory_body(app: &mut App, ui: &mut egui::Ui) {
                 system.commit_used_percent() / 100.0,
                 system.commit_limit_bytes > 0,
             ),
-        ]
-        .iter()
-        .enumerate()
-        {
+        ];
+        for (row, (title, share, available)) in rows.iter().enumerate() {
             let y = bars.top() + row as f32 * 15.0;
             painter.text(
                 pos2(bars.left(), y + 6.0),
@@ -224,6 +222,27 @@ fn memory_body(app: &mut App, ui: &mut egui::Ui) {
                 colors(ui.ctx()).memory,
             );
         }
+        if kit::expand_button(ui, bars, t("Physical memory")) {
+            crate::chart_view::bars(
+                ui,
+                app,
+                t("Physical memory"),
+                rows.into_iter()
+                    .map(|(title, share, available)| {
+                        (
+                            title.to_owned(),
+                            if available {
+                                Unit::Percent.format(share * 100.0)
+                            } else {
+                                "–".into()
+                            },
+                            if available { share } else { 0.0 },
+                            colors(ui.ctx()).memory,
+                        )
+                    })
+                    .collect(),
+            );
+        }
         ui.add_space(6.0);
     }
 
@@ -240,6 +259,7 @@ fn memory_body(app: &mut App, ui: &mut egui::Ui) {
     let at = system.as_ref();
     let tracks = [
         Track {
+            unit: Unit::Percent,
             title: "In use",
             value_text: at.map_or_else(String::new, |item| {
                 if item.memory_total_bytes > 0 {
@@ -255,6 +275,7 @@ fn memory_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
         Track {
+            unit: Unit::PerSecond,
             title: "Paging in",
             value_text: at.map_or_else(String::new, |item| format!("{:.0}/s", item.pages_in_per_s)),
             color: colors(ui.ctx()).disk,
@@ -264,12 +285,7 @@ fn memory_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
     ];
-    charts(
-        app,
-        ui,
-        &tracks,
-        &[&|v| format!("{v:.0} %"), &|v| format!("{v:.0}/s")],
-    );
+    charts(app, ui, &tracks, t("Physical memory"));
     ui.add_space(8.0);
 
     let committed_text = |node: &Node| bytes(node.usage.private_bytes as f64);
@@ -441,9 +457,19 @@ fn memory_map(app: &mut App, ui: &mut egui::Ui) {
     }
     let height = (ui.clip_rect().height() * 0.5).clamp(MIN_MAP_HEIGHT, 420.0);
     let selected = app.selection.as_ref().map(|node| node.key);
-    let interaction = crate::treemap::show(ui, height, &items, total as f64, selected, &|value| {
-        bytes(value)
-    });
+    let interaction = crate::treemap::show(
+        ui,
+        height,
+        &items,
+        total as f64,
+        selected,
+        t(if app.memory_map_free {
+            "RAM by process group"
+        } else {
+            "Memory by process group"
+        }),
+        None,
+    );
     if let Some(key) = interaction.clicked.or(interaction.double_clicked)
         && let Some(node) = find_node(&tree, key)
     {
@@ -530,6 +556,24 @@ fn drive_rows(app: &mut App, ui: &mut egui::Ui, system: &SystemMetric) {
                 disk.busy_percent / 100.0,
                 colors(ui.ctx()).disk,
             );
+            let bounds = Rect::from_min_max(
+                pos2(rect.left() + 40.0, y - 9.0),
+                pos2(rect.right() - 512.0, y + 9.0),
+            );
+            let title = tf("Drive {}", &[&disk.name()]);
+            if kit::expand_button(ui, bounds, &title) {
+                crate::chart_view::bars(
+                    ui,
+                    app,
+                    &title,
+                    vec![(
+                        t("Busy").into(),
+                        Unit::Percent.format(disk.busy_percent),
+                        disk.busy_percent / 100.0,
+                        colors(ui.ctx()).disk,
+                    )],
+                );
+            }
         }
         let mut cells = vec![
             (
@@ -573,22 +617,35 @@ pub fn disks(app: &mut App, ui: &mut egui::Ui) {
 
 fn disks_body(app: &mut App, ui: &mut egui::Ui) {
     let system = current(app);
-    let selected = system.as_ref().and_then(|s| {
-        s.disks
-            .iter()
-            .find(|disk| app.drive.as_deref() == Some(disk.label.as_str()))
-    });
-    let title = selected.map_or_else(
+    // Keep the selection for the entire draw, even when the cursor is on
+    // a frame that has no reading for this drive.
+    let drive = app.drive.clone();
+    let title = drive.as_deref().map_or_else(
         || t("All drives").to_string(),
-        |disk| tf("Drive {}", &[&disk.name()]),
+        |label| tf("Drive {}", &[&DiskMetric::name_for_label(label)]),
     );
-    let detail = if selected.is_some() {
-        t("Activity of the selected drive").to_string()
-    } else {
-        system.as_ref().map_or_else(
-            || t("Drive details unavailable").to_string(),
-            |s| tf("Drives: {}", &[&s.disks.len().to_string()]),
-        )
+    let measurements = |item: &SystemMetric| match &drive {
+        Some(label) => item
+            .disks
+            .iter()
+            .find(|disk| &disk.label == label)
+            .map(|disk| (disk.read_per_s + disk.write_per_s, disk.latency_ms)),
+        // Across drives, show total throughput and the slowest response.
+        None => Some(item.disks.iter().fold(
+            (0.0, item.probes.io_ms.max(0.0)),
+            |(total, slowest), disk| {
+                (
+                    total + (disk.read_per_s + disk.write_per_s),
+                    slowest.max(disk.latency_ms),
+                )
+            },
+        )),
+    };
+    let at = system.as_ref().and_then(measurements);
+    let detail = match (&drive, &system) {
+        (None, Some(item)) => tf("Drives: {}", &[&item.disks.len().to_string()]),
+        (Some(_), _) if at.is_some() => t("Activity of the selected drive").to_string(),
+        _ => t("Drive details unavailable").to_string(),
     };
     kit::device_header(ui, icon::DISK, colors(ui.ctx()).disk, &title, &detail);
 
@@ -596,38 +653,15 @@ fn disks_body(app: &mut App, ui: &mut egui::Ui) {
         drive_rows(app, ui, system);
         ui.add_space(8.0);
     }
-    // Use the selected drive alone. Otherwise show totals and the slowest drive.
-    let drive = app.drive.clone();
-    let chosen = drive.clone();
-    let throughput_of = move |item: &SystemMetric| -> f32 {
-        item.disks
-            .iter()
-            .filter(|disk| chosen.as_ref().is_none_or(|wanted| &disk.label == wanted))
-            .map(|disk| disk.read_per_s + disk.write_per_s)
-            .sum()
-    };
-    let latency_of = move |item: &SystemMetric| -> f32 {
-        match &drive {
-            Some(wanted) => item
-                .disks
-                .iter()
-                .find(|disk| &disk.label == wanted)
-                .map_or(0.0, |disk| disk.latency_ms),
-            None => item
-                .worst_disk()
-                .map_or(0.0, |disk| disk.latency_ms)
-                .max(item.probes.io_ms),
-        }
-    };
-    let throughput = |frame: &Frame| throughput_of(&frame.system);
-    let latency = |frame: &Frame| latency_of(&frame.system);
+    let throughput = |frame: &Frame| measurements(&frame.system).map_or(f32::NAN, |(rate, _)| rate);
+    let latency = |frame: &Frame| measurements(&frame.system).map_or(f32::NAN, |(_, ms)| ms);
     let range = app.range();
     let throughput_max = auto_max(app.data.source_frames(), range, &throughput, 10.0 * MIB);
-    let at = system.as_ref();
     let tracks = [
         Track {
+            unit: Unit::Rate,
             title: "Throughput",
-            value_text: at.map_or_else(String::new, |item| rate(throughput_of(item))),
+            value_text: at.map_or_else(|| "–".to_string(), |(value, _)| rate(value)),
             color: colors(ui.ctx()).disk,
             max: throughput_max,
             scale_text: Some(format!("{}/s", bytes(f64::from(throughput_max)))),
@@ -635,10 +669,12 @@ fn disks_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
         Track {
+            unit: Unit::Milliseconds,
             title: "Latency",
-            value_text: at.map_or_else(String::new, |item| {
-                format!("{} ms", crate::i18n::decimal(latency_of(item), 1))
-            }),
+            value_text: at.map_or_else(
+                || "–".to_string(),
+                |(_, ms)| format!("{} ms", crate::i18n::decimal(ms, 1)),
+            ),
             color: colors(ui.ctx()).ink_soft,
             max: 50.0,
             scale_text: Some("50 ms".to_string()),
@@ -646,12 +682,7 @@ fn disks_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: Some(30.0),
         },
     ];
-    charts(
-        app,
-        ui,
-        &tracks,
-        &[&rate, &|v| format!("{} ms", crate::i18n::decimal(v, 1))],
-    );
+    charts(app, ui, &tracks, &title);
     ui.add_space(8.0);
 
     consumers(
@@ -672,17 +703,11 @@ pub fn gpu(app: &mut App, ui: &mut egui::Ui) {
     performance_page(app, ui, icon::GPU, "GPU", gpu_body);
 }
 
-fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
-    let system = current(app);
-    // Use the adapter selected in the device list or the primary GPU by default.
-    let index = crate::devices::shown_gpu(app);
-    let count = system.as_ref().map_or(0, |item| item.gpus.len());
-    let info = system
-        .as_ref()
-        .and_then(|item| crate::devices::gpu_at(item, index));
+/// Name of a graphics card. With several, it starts with the number from Task Manager.
+pub fn gpu_title(app: &App, index: GpuIndex, several: bool) -> String {
     let names = &app.source().gpu_names;
     let name = if app.demo && app.source().is_local() {
-        if count > 1 && index == GpuIndex::At(0) {
+        if several && index == GpuIndex::At(0) {
             t("Integrated graphics")
         } else {
             t("Sample graphics card")
@@ -695,10 +720,21 @@ fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
         }
         .unwrap_or(t("Graphics card"))
     };
-    let name = match index {
-        GpuIndex::At(index) if count > 1 => format!("GPU {index} · {name}"),
+    match index {
+        GpuIndex::At(index) if several => format!("GPU {index} · {name}"),
         _ => name.to_string(),
-    };
+    }
+}
+
+fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
+    let system = current(app);
+    // Use the adapter selected in the device list or the primary GPU by default.
+    let index = crate::devices::shown_gpu(app);
+    let count = system.as_ref().map_or(0, |item| item.gpus.len());
+    let info = system
+        .as_ref()
+        .and_then(|item| crate::devices::gpu_at(item, index));
+    let name = gpu_title(app, index, count > 1);
     let detail = info
         .and_then(|gpu| gpu.memory_total_bytes)
         .filter(|total| *total > 0)
@@ -774,6 +810,7 @@ fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
     };
     let tracks = [
         Track {
+            unit: Unit::Percent,
             title: "Load",
             value_text: known(gpu.utilization_percent, "%"),
             color: colors(ui.ctx()).heat,
@@ -783,6 +820,7 @@ fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
         Track {
+            unit: Unit::Celsius,
             title: "Temperature",
             value_text: known(gpu.temperature_c, "°C"),
             color: colors(ui.ctx()).disk,
@@ -792,6 +830,7 @@ fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: Some(80.0),
         },
         Track {
+            unit: Unit::Percent,
             title: "Fan",
             value_text: gpu
                 .fan_percent
@@ -803,14 +842,7 @@ fn gpu_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
     ];
-    charts(
-        app,
-        ui,
-        &tracks,
-        &[&|v| format!("{v:.0} %"), &|v| format!("{v:.0} °C"), &|v| {
-            format!("{v:.0} %")
-        }],
-    );
+    charts(app, ui, &tracks, &name);
     ui.add_space(8.0);
     gpu_consumers(app, ui);
 }
@@ -997,6 +1029,7 @@ fn network_body(app: &mut App, ui: &mut egui::Ui) {
     let at = system.as_ref();
     let tracks = [
         Track {
+            unit: Unit::Rate,
             title: "Download",
             value_text: at.map_or_else(String::new, |item| rate(item.net_down_per_s)),
             color: colors(ui.ctx()).network,
@@ -1006,6 +1039,7 @@ fn network_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
         Track {
+            unit: Unit::Rate,
             title: "Upload",
             value_text: at.map_or_else(String::new, |item| rate(item.net_up_per_s)),
             color: colors(ui.ctx()).memory,
@@ -1015,7 +1049,7 @@ fn network_body(app: &mut App, ui: &mut egui::Ui) {
             threshold: None,
         },
     ];
-    charts(app, ui, &tracks, &[&rate, &rate]);
+    charts(app, ui, &tracks, t("Network"));
     ui.add_space(8.0);
 
     // Per-process traffic volumes require kernel events in full mode. Connections are always

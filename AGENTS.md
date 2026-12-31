@@ -27,6 +27,8 @@
   release. Remove a worktree only when it is clean and fully merged.
 - The version is under `[workspace.package]` in [Cargo.toml](Cargo.toml).
   `cargo xtask dist` creates a directory and an archive in `target/dist`.
+  It keeps local paths and names out of both and stops if a file still has one.
+  Package for Linux from a clone in a Linux file system to keep the permissions.
   The Windows package requires the sensor helper.
 - When dependencies change, fetch Cargo dependencies and restore NuGet packages.
   Review the [third-party notices](packaging/third-party/README.txt) and update

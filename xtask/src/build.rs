@@ -27,7 +27,7 @@ const PACKAGES: &[&str] = &["mon-desktop", "mon-runner"];
 /// Remove obsolete executable names so old shortcuts cannot start outdated builds.
 const RETIRED: &[&str] = &["mon-desktop"];
 /// Build bundled extensions first so the app can embed their hashes.
-const PLUGIN_PACKAGES: [&str; 2] = ["mon-plugin", "mon-remote-plugin"];
+const PLUGIN_PACKAGES: [&str; 3] = ["mon-plugin", "mon-remote-plugin", "mon-agents-plugin"];
 
 fn unique_id() -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -68,11 +68,50 @@ pub fn run(args: &[String]) -> io::Result<()> {
     };
     let root = &crate::workspace();
     let _lock = build_lock(&root.join("target"))?;
-    build_locked(root, profile, &build_id(root))
+    build_locked(root, profile, &build_id(root), &[])
 }
 
-/// The caller holds the build lock and supplies the build ID.
-pub(crate) fn build_locked(root: &Path, profile: &str, id: &str) -> io::Result<()> {
+/// Folders of this computer that must not appear in a package, with the names that replace them.
+pub(crate) fn private_folders(root: &Path) -> Vec<(PathBuf, &'static str)> {
+    let tool = |variable: &str, folder: &str| {
+        env::var_os(variable)
+            .map(PathBuf::from)
+            .or_else(|| Some(env::home_dir()?.join(folder)))
+    };
+    let tools = [
+        (tool("CARGO_HOME", ".cargo"), "cargo"),
+        (tool("RUSTUP_HOME", ".rustup"), "rustup"),
+    ];
+    std::iter::once((root.to_path_buf(), "lumon"))
+        .chain(
+            tools
+                .into_iter()
+                .filter_map(|(path, name)| Some((path?, name))),
+        )
+        .collect()
+}
+
+/// Compiler flags in Cargo's encoding that replace the folders in panic messages and debug info.
+fn without_private_folders(folders: &[(PathBuf, &str)]) -> String {
+    let mut flags: Vec<String> = folders
+        .iter()
+        .map(|(path, name)| format!("--remap-path-prefix={}={name}", path.display()))
+        .collect();
+    if cfg!(windows) {
+        // Executables name their PDB. Keep the file name only.
+        flags.push("-Clink-arg=/PDBALTPATH:%_PDB%".to_string());
+    }
+    flags.join("\x1f")
+}
+
+/// The caller holds the build lock and supplies the build ID. Packages name the folders to keep out
+/// of the programs, other builds none.
+pub(crate) fn build_locked(
+    root: &Path,
+    profile: &str,
+    id: &str,
+    private: &[(PathBuf, &str)],
+) -> io::Result<()> {
     // Keep output local to this worktree regardless of external Cargo settings.
     let target = root.join("target");
     let cache = target.join("build-cache");
@@ -85,10 +124,10 @@ pub(crate) fn build_locked(root: &Path, profile: &str, id: &str) -> io::Result<(
     println!("Build ID {id}");
     println!("Building in {}", cache.display());
     let built = cache.join(profile);
-    cargo_build(root, &cache, profile, id, &PLUGIN_PACKAGES, None)?;
+    cargo_build(root, &cache, profile, id, private, &PLUGIN_PACKAGES, None)?;
     // Hash the exact manifests and executables that will ship.
     let trusted = trusted_plugins(root, &built)?;
-    cargo_build(root, &cache, profile, id, PACKAGES, Some(&trusted))?;
+    cargo_build(root, &cache, profile, id, private, PACKAGES, Some(&trusted))?;
     #[cfg(not(windows))]
     let programs = without_debug_sections(&built, &names)?;
     #[cfg(windows)]
@@ -97,7 +136,7 @@ pub(crate) fn build_locked(root: &Path, profile: &str, id: &str) -> io::Result<(
     cleanup(&destination, &names)?;
     retire(&destination)?;
     #[cfg(windows)]
-    publish_sensors(root, &destination.join("sensors"));
+    publish_sensors(root, &destination.join("sensors"), !private.is_empty());
     publish_plugins(root, &built, &destination)?;
     #[cfg(not(windows))]
     write_desktop_entry(root, &destination)?;
@@ -111,6 +150,7 @@ fn cargo_build(
     cache: &Path,
     profile: &str,
     id: &str,
+    private: &[(PathBuf, &str)],
     packages: &[&str],
     trusted: Option<&str>,
 ) -> io::Result<()> {
@@ -125,6 +165,20 @@ fn cargo_build(
     if let Some(trusted) = trusted {
         // The app starts only extensions that match these hashes (crates/plugin, package).
         command.env("MON_TRUSTED_PLUGINS", trusted);
+    }
+    if !private.is_empty() {
+        command.env("CARGO_ENCODED_RUSTFLAGS", without_private_folders(private));
+        // Extensions keep the debug info of their C code. MSVC writes it to the PDB.
+        #[cfg(not(windows))]
+        command.env(
+            "CFLAGS",
+            private.iter().fold(
+                env::var("CFLAGS").unwrap_or_default(),
+                |flags, (path, name)| {
+                    format!("{flags} -ffile-prefix-map={}={name}", path.display())
+                },
+            ),
+        );
     }
     if profile == "release" {
         command.arg("--release");
@@ -296,9 +350,10 @@ pub(crate) fn build_id(root: &Path) -> String {
 /// Publish the .NET sensor helper to `sensors/` next to the executables. Without the
 /// .NET SDK the app still runs, but CPU and motherboard sensors are unavailable.
 /// The installed helper runs from Program Files, leaving the build files unlocked.
+/// For a package, leave out the local path of its symbols and the commit.
 /// Return whether this run published a fresh copy to `output`.
 #[cfg(windows)]
-pub(crate) fn publish_sensors(root: &Path, output: &Path) -> bool {
+pub(crate) fn publish_sensors(root: &Path, output: &Path, package: bool) -> bool {
     let project = root.join("sidecars").join("sensors");
     let status = Command::new("dotnet")
         .current_dir(&project)
@@ -312,6 +367,14 @@ pub(crate) fn publish_sensors(root: &Path, output: &Path) -> bool {
             // Persistent build servers can prevent worktree removal.
             "--disable-build-servers",
         ])
+        .args(
+            [
+                format!("-p:PathMap={}=lumon", root.display()),
+                "-p:IncludeSourceRevisionInInformationalVersion=false".to_string(),
+            ]
+            .into_iter()
+            .filter(|_| package),
+        )
         .arg("--output")
         .arg(output)
         .status();

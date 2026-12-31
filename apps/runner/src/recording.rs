@@ -234,6 +234,7 @@ impl BootRecorder {
         &mut self,
         frame: &mon_model::Frame,
         meta: impl FnMut(&mon_model::ProcKey) -> Option<mon_model::ProcMeta>,
+        evidence: impl FnMut(&mon_model::ProcKey) -> Vec<mon_model::ProcKey>,
     ) -> io::Result<()> {
         // Previous boots can expire while the runner stays up for days.
         let hour = frame.time_ms / (3600 * 1000);
@@ -247,7 +248,7 @@ impl BootRecorder {
                 self.max_bytes,
             )?;
         }
-        self.recorder.record(frame, meta)
+        self.recorder.record_with(frame, meta, evidence)
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -362,7 +363,7 @@ pub type Send<'a> = &'a mut dyn FnMut(mon_wire::convert::HistoryChunk) -> Contro
 /// Streams read-only history to the host computer in separate chunks per boot. Keeps at most one
 /// recording block, [`CHUNK_FRAMES`] ticks and the interval's metadata in memory. `overview`
 /// requests minute summaries. Otherwise, each chunk carries ticks and any unsent metadata for their
-/// processes and ancestors. Checks `go_on` periodically for cancellation.
+/// processes, their ancestors and what proves their agent. Checks `go_on` periodically for cancellation.
 pub fn history(
     root: &Path,
     from_ms: u64,
@@ -405,15 +406,16 @@ fn period(
     send: Send,
     go_on: &dyn Fn() -> bool,
 ) -> ControlFlow<()> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
-    use mon_model::{Frame, ProcKey, ProcMeta};
+    use mon_collect::catalog::{Catalog, Platform};
+    use mon_model::{Frame, ProcKey};
 
     /// Sends missing metadata in chunks of up to [`CHUNK_BYTES`], then the ticks and note.
     fn chunk(
         boot_id: &str,
         frames: Vec<Frame>,
-        metas: &HashMap<ProcKey, ProcMeta>,
+        metas: &Catalog,
         sent: &mut HashSet<ProcKey>,
         note: String,
         send: &mut dyn FnMut(mon_wire::convert::HistoryChunk) -> ControlFlow<()>,
@@ -425,26 +427,27 @@ fn period(
             note,
             ..Default::default()
         };
-        let mut wanted: Vec<ProcKey> = frames
-            .iter()
-            .flat_map(|frame| {
-                frame
-                    .usage
-                    .iter()
-                    .map(|(key, _)| *key)
-                    .chain(frame.churn.iter().filter_map(|group| group.parent))
-            })
+        let shown = frames.iter().flat_map(|frame| {
+            frame
+                .usage
+                .iter()
+                .map(|(key, _)| *key)
+                .chain(frame.churn.iter().filter_map(|group| group.parent))
+        });
+        // Evidence can turn up after a process was sent, so look at those again.
+        let mut wanted: Vec<ProcKey> = metas
+            .with_evidence(sent.iter().copied().chain(shown).collect())
+            .into_iter()
+            .filter(|key| !sent.contains(key))
             .collect();
+        wanted.sort_unstable();
         let mut chosen = Vec::new();
         let mut chosen_bytes = 0;
-        while let Some(key) = wanted.pop() {
+        for key in wanted {
             let Some(meta) = metas.get(&key) else {
                 continue;
             };
-            if !sent.insert(key) {
-                continue;
-            }
-            wanted.extend(meta.parent);
+            sent.insert(key);
             let bytes = mon_wire::convert::metas_footprint(std::slice::from_ref(meta));
             if chosen_bytes + bytes > CHUNK_BYTES && !chosen.is_empty() {
                 send(part(Vec::new(), std::mem::take(&mut chosen), String::new()))?;
@@ -471,7 +474,7 @@ fn period(
         send(part(frames, Vec::new(), note))
     }
 
-    let mut metas: HashMap<ProcKey, ProcMeta> = HashMap::new();
+    let mut metas = Catalog::for_platform(Platform::Linux);
     let mut meta_bytes = 0usize;
     let mut sent: HashSet<ProcKey> = HashSet::new();
     let mut frames = Vec::new();
@@ -485,10 +488,10 @@ fn period(
         }
         match item {
             mon_recorder::Item::Meta(meta) => {
-                if !metas.contains_key(&meta.key) {
+                if !metas.contains(&meta.key) {
                     meta_bytes += mon_wire::convert::metas_footprint(std::slice::from_ref(&meta));
                 }
-                metas.insert(meta.key, meta);
+                metas.insert(meta);
                 if meta_bytes > META_BUDGET {
                     notes.push("too many processes in this period; the rest is missing");
                     return ControlFlow::Break(());
@@ -590,17 +593,22 @@ mod tests {
             ..Frame::default()
         };
         recorder
-            .record(&frame, |_| {
-                Some(ProcMeta {
-                    key,
-                    parent: None,
-                    parent_pid: 1,
-                    name: name.to_string(),
-                    session: 0,
-                    command: None,
-                    directory: None,
-                })
-            })
+            .record(
+                &frame,
+                |_| {
+                    Some(ProcMeta {
+                        key,
+                        parent: None,
+                        parent_pid: 1,
+                        name: name.to_string(),
+                        session: 0,
+                        command: None,
+                        directory: None,
+                        inherited: Default::default(),
+                    })
+                },
+                |_| Vec::new(),
+            )
             .unwrap();
     }
 
@@ -741,7 +749,7 @@ mod tests {
             };
             for second in 0..1800 {
                 frame.time_ms = base + second * 1000;
-                recorder.record(&frame, |_| None).unwrap();
+                recorder.record(&frame, |_| None, |_| Vec::new()).unwrap();
             }
             recorder.flush().unwrap();
         }
@@ -765,6 +773,85 @@ mod tests {
     }
 
     /// With many processes per tick, both byte and tick limits apply.
+    /// The programs that prove an agent are idle or gone, so no tick names them. One of them is
+    /// recorded only after the first chunk was sent.
+    #[test]
+    fn history_brings_what_proves_the_agent_of_a_program() {
+        use mon_collect::catalog::{Catalog, Platform};
+        use mon_collect::tree::owner_of;
+
+        let root = temp("evidence");
+        let key = |pid: u32| ProcKey {
+            pid,
+            start_time: u64::from(pid),
+        };
+        let meta = |pid: u32, parent: Option<u32>, name: &str, session: bool| ProcMeta {
+            key: key(pid),
+            parent: parent.map(key),
+            parent_pid: parent.unwrap_or(0),
+            name: name.to_string(),
+            session: 0,
+            command: None,
+            directory: None,
+            inherited: mon_model::Inherited {
+                sessions: session
+                    .then(|| mon_model::AgentSession {
+                        agent: "claude".to_string(),
+                        id: "session-0001".to_string(),
+                    })
+                    .into_iter()
+                    .collect(),
+                partial: false,
+            },
+        };
+        let mut catalog = Catalog::for_platform(Platform::Linux);
+        catalog.insert(meta(1, None, "systemd", false));
+        catalog.insert(meta(20, Some(1), "node", true));
+        let start = 500 * 3600 * 1000;
+        let mut recorder =
+            BootRecorder::open(&root, &context("boot"), start, u64::MAX / 2, u64::MAX).unwrap();
+        for tick in 0..50 {
+            if tick == 30 {
+                catalog.insert(meta(10, Some(1), "claude", false));
+                catalog.insert(meta(11, Some(10), "bash", true));
+            }
+            let frame = Frame {
+                time_ms: start + tick * 1000,
+                interval_s: 1.0,
+                usage: vec![(key(20), ProcUsage::default())],
+                ..Frame::default()
+            };
+            recorder
+                .record(
+                    &frame,
+                    |key| catalog.get(key).cloned(),
+                    |key| catalog.evidence(key),
+                )
+                .unwrap();
+        }
+        recorder.flush().unwrap();
+
+        let mut received = Catalog::for_platform(Platform::Linux);
+        let mut count = 0;
+        history(
+            &root,
+            start,
+            start + 60_000,
+            false,
+            &mut |chunk| {
+                for meta in chunk.metas {
+                    count += 1;
+                    received.insert(meta);
+                }
+                ControlFlow::Continue(())
+            },
+            &|| true,
+        );
+        assert_eq!(count, 4, "jeder Prozess einmal");
+        assert_eq!(owner_of(key(20), &received).unwrap().key, key(10));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn chunks_are_bounded_in_bytes_with_many_processes() {
         let root = temp("history-wide");
@@ -789,17 +876,22 @@ mod tests {
             for second in 0..60 {
                 frame.time_ms = base + second * 1000;
                 recorder
-                    .record(&frame, |key| {
-                        Some(ProcMeta {
-                            key: *key,
-                            parent: None,
-                            parent_pid: 1,
-                            name: "worker".to_string(),
-                            session: 0,
-                            command: Some("x".repeat(200)),
-                            directory: None,
-                        })
-                    })
+                    .record(
+                        &frame,
+                        |key| {
+                            Some(ProcMeta {
+                                key: *key,
+                                parent: None,
+                                parent_pid: 1,
+                                name: "worker".to_string(),
+                                session: 0,
+                                command: Some("x".repeat(200)),
+                                directory: None,
+                                inherited: Default::default(),
+                            })
+                        },
+                        |_| Vec::new(),
+                    )
                     .unwrap();
             }
             recorder.flush().unwrap();

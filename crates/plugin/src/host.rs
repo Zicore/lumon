@@ -36,8 +36,8 @@ pub use os::is_elevated;
 use crate::manifest::{Capability, FILE, Manifest};
 use crate::package::{Digest, Package};
 use crate::protocol::{
-    self, CONTRACT_MAJOR, CONTRACT_MINOR, DATA_DIR, FromPlugin, MAX_SOURCES, RemoteRequest,
-    RemoteState, SourceDescription, ToPlugin,
+    self, AgentReport, AgentWatch, CONTRACT_MAJOR, CONTRACT_MINOR, DATA_DIR, FromPlugin,
+    MAX_SOURCES, RemoteRequest, RemoteState, SourceDescription, ToPlugin,
 };
 
 /// Committed memory limit for the extension, independent of resident size (ADR 0005 §4).
@@ -96,6 +96,8 @@ pub enum Event {
     Remote(RemoteState),
     /// Part of a history response for a computer reported by the extension.
     History(crate::protocol::HistoryAnswer),
+    /// What the watched agents are working on, from an extension with `agents.sessions`.
+    Agents(AgentReport),
 }
 
 /// Memory used by messages awaiting processing. The reader thread waits for space.
@@ -199,17 +201,30 @@ impl Plugin {
     /// Queues a request without waiting. Fails if the extension lacks `network.listen` or is not
     /// running.
     pub fn request(&mut self, request: RemoteRequest) -> Result<(), String> {
-        if !self
-            .manifest
-            .capabilities
-            .contains(&Capability::NetworkListen)
-        {
+        if !self.can(Capability::NetworkListen) {
             return Err("this extension accepts no connections".to_string());
         }
+        self.queue(ToPlugin::Remote(request))
+    }
+
+    /// Queues the list of agents to follow without waiting. Fails if the extension lacks
+    /// `agents.sessions` or is not running.
+    pub fn watch_agents(&mut self, watch: AgentWatch) -> Result<(), String> {
+        if !self.can(Capability::AgentSessions) {
+            return Err("this extension reads no agent sessions".to_string());
+        }
+        self.queue(ToPlugin::Agents(watch))
+    }
+
+    pub fn can(&self, capability: Capability) -> bool {
+        self.manifest.capabilities.contains(&capability)
+    }
+
+    fn queue(&self, message: ToPlugin) -> Result<(), String> {
         let running = self.running.as_ref().ok_or("not running")?;
         running
             .outbox
-            .try_send(ToPlugin::Remote(request))
+            .try_send(message)
             .map_err(|_| "the extension is busy".to_string())
     }
 
@@ -635,6 +650,12 @@ fn accept(
                 return Err("reports connections without the capability network.listen".to_string());
             }
             events.push(Event::Remote(state));
+        }
+        FromPlugin::Agents(report) => {
+            if !manifest.capabilities.contains(&Capability::AgentSessions) {
+                return Err("reports agents without the capability agents.sessions".to_string());
+            }
+            events.push(Event::Agents(report));
         }
         FromPlugin::Health { id } => match running.health_waiting {
             Some((waiting, _)) if waiting == id => {

@@ -15,7 +15,7 @@ name = "mon-plugin-remote"
 path = "src/main.rs"
 
 [dependencies]
-mon-ipc = { version = "0.1.0", path = "../../crates/ipc" }
+mon-ipc = { path = "../../crates/ipc" }
 mon-plugin = { path = "../../crates/plugin" }
 mon-remote = { path = "../../crates/remote" }
 mon-wire = { path = "../../crates/wire" }

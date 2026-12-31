@@ -2,11 +2,17 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod agent_commands;
+mod agent_work;
+mod agents;
+#[cfg(test)]
+mod agents_tests;
 mod analysis;
 mod app;
 mod app_icons;
 mod autostarts;
 mod cache;
+mod chart_view;
 mod charts;
 mod computers;
 mod data;
@@ -29,6 +35,8 @@ mod resources;
 #[cfg(windows)]
 mod sensors;
 mod settings;
+#[cfg(test)]
+mod snapshot;
 mod source;
 mod storage;
 #[cfg(test)]

@@ -14,7 +14,7 @@ name = "mon-plugin-demo"
 path = "src/bin/demo.rs"
 
 [dependencies]
-mon-ipc = { version = "0.1.0", path = "../ipc" }
+mon-ipc = { path = "../ipc" }
 mon-model = { path = "../model", features = ["serde"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", features = ["derive"] }

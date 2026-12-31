@@ -28,6 +28,8 @@ pub enum Capability {
     SourceHistory,
     /// Accepts incoming network connections.
     NetworkListen,
+    /// Reads the local session files of coding agents and reports what they work on.
+    AgentSessions,
 }
 
 impl Capability {
@@ -36,6 +38,7 @@ impl Capability {
             "source.telemetry" => Some(Self::SourceTelemetry),
             "source.history" => Some(Self::SourceHistory),
             "network.listen" => Some(Self::NetworkListen),
+            "agents.sessions" => Some(Self::AgentSessions),
             _ => None,
         }
     }
@@ -45,6 +48,7 @@ impl Capability {
             Self::SourceTelemetry => "source.telemetry",
             Self::SourceHistory => "source.history",
             Self::NetworkListen => "network.listen",
+            Self::AgentSessions => "agents.sessions",
         }
     }
 }
@@ -241,7 +245,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 4, "{checked} manifests");
+        assert!(checked >= 6, "{checked} manifests");
     }
 
     #[test]
